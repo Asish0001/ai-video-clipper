@@ -176,6 +176,7 @@ class Captions(BaseModel):
 
 class ExportOptions(BaseModel):
     burn: bool = False
+    vertical: bool = False
     font_size: int = Field(default=24,ge=12,le=60)
     color: str = Field(default='#ffffff',pattern=r'^#[0-9a-fA-F]{6}$')
     background: bool = False
@@ -286,9 +287,11 @@ def process(j):
                 start=max(0,seg['start']); end=min(length,seg['end'])
                 if start < end:
                     captions.append(dict(start=start,end=end,text=seg['text']))
-            current=get('clips',clip['id'])
-            if current['revision']!=clip['revision']: raise RuntimeError('Clip changed during transcription. Transcribe again for the new boundaries.')
-            current['captions']=captions; put('clips',current)
+            with JOB_LOCK:
+                check(jid)
+                current=get('clips',clip['id'])
+                if current['revision']!=clip['revision']: raise RuntimeError('Clip changed during transcription. Transcribe again for the new boundaries.')
+                current['captions']=captions; put('clips',current)
         finally:
             wav.unlink(missing_ok=True)
             transcript.unlink(missing_ok=True)
@@ -296,8 +299,17 @@ def process(j):
         stage(jid,'exporting'); clip=j['clip']; options=j['options']; v=get('videos',clip['video_id'])
         target=ROOT/'exports'/f'{jid}.mp4'; sub=ROOT/'temp'/f'{jid}.srt'
         try:
-            args=['ffmpeg','-v','error','-y','-ss',str(clip['start']),'-i',v['path'],'-t',str(clip['end']-clip['start']),'-map','0:v:0','-map','0:a:0?']
-            vf=['scale=trunc(iw/2)*2:trunc(ih/2)*2']
+            args=['ffmpeg','-v','error','-y','-ss',str(clip['start']),'-i',v['path'],'-t',str(clip['end']-clip['start']),'-map','0:a:0?']
+            if options.get('vertical', False):
+                vf = [
+                    '[0:v]split=2[bg][fg];'
+                    '[bg]scale=1080:1920:force_original_aspect_ratio=increase,'
+                    'crop=1080:1920,boxblur=30:10[blur];'
+                    '[fg]scale=1080:1920:force_original_aspect_ratio=decrease[front];'
+                    '[blur][front]overlay=(W-w)/2:(H-h)/2[vout]'
+                ]
+            else:
+                vf = ['scale=trunc(iw/2)*2:trunc(ih/2)*2']
             if options['burn']:
                 if not clip['captions']: raise RuntimeError('Add or generate captions before exporting with subtitles.')
                 # Strip subtitle control syntax; text remains literal in generated SRT.
@@ -306,9 +318,36 @@ def process(j):
                 color=options['color'].lstrip('#'); color=color[4:6]+color[2:4]+color[0:2]
                 align={'bottom':2,'middle':5,'top':8}[options['position']]
                 style=f'FontSize={options["font_size"]},PrimaryColour=&H00{color},Outline=2,BorderStyle={3 if options["background"] else 1},Alignment={align},MarginV=24'
-                vf.append(f"subtitles=filename='{sub.name}':force_style='{style}'")
-            args+=['-vf',','.join(vf),'-c:v','libx264','-preset','fast','-crf','20','-c:a','aac','-movflags','+faststart',str(target)]
-            run(args,jid,cwd=ROOT/'temp'); metadata=probe(target,jid); check(jid)
+                if not options.get('vertical', False):
+                    vf.append(f"subtitles=filename='{sub.name}':force_style='{style}'")
+            if options.get('vertical', False):
+                graph = vf[0]
+
+                if options['burn']:
+                    graph += (
+                        f";[vout]subtitles=filename='{sub.name}':"
+                        f"force_style='{style}'[final]"
+                    )
+                    output_label = '[final]'
+                else:
+                    output_label = '[vout]'
+                args += [
+                    '-filter_complex', graph,
+                    '-map', output_label
+                ]
+            else:
+                args += ['-map', '0:v:0', '-vf', ','.join(vf)]
+
+            args += ['-c:v','libx264',
+                     '-preset','fast',
+                     '-crf','20',
+                    '-c:a','aac',
+                    '-movflags','+faststart',
+                    str(target)]
+            run(args,jid,cwd=ROOT/'temp')
+            metadata=probe(target,jid)
+            check(jid)
+
             put('exports',dict(id=jid,clip_id=clip['id'],video_id=v['id'],path=str(target),created=time.time(),metadata=metadata,options=options,start=clip['start'],end=clip['end']))
         except BaseException:
             target.unlink(missing_ok=True); raise
@@ -386,6 +425,18 @@ def manual(ident:str,b:Bounds):
     if not v.get('ready'): raise HTTPException(409,'Video is not ready')
     bounds(v,b)
     return put('clips',dict(id=uuid.uuid4().hex,video_id=ident,start=b.start,end=b.end,event=None,score=None,reasons=['Manual clip'],captions=[],revision=0))
+
+@app.delete('/api/clips/{ident}')
+def delete_clip(ident:str):
+    with JOB_LOCK:
+        get('clips',ident)
+        with connect() as c:
+            c.execute('DELETE FROM clips WHERE id=?',(ident,))
+        for job in all_rows('jobs'):
+            if job.get('kind')=='transcribe' and job.get('clip',{}).get('id')==ident and job['state'] not in TERMINAL:
+                job['cancel_requested']=True
+                put('jobs',job)
+    return dict(deleted=ident)
 
 @app.patch('/api/clips/{ident}')
 def trim(ident:str,b:Bounds):

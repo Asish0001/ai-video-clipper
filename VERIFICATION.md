@@ -1,11 +1,20 @@
 # Verification report
 
-Verified 2026-11-13 in a Linux container with Python 3.12, Node, and software FFmpeg. The target Mac/Python 3.11 environment was not available.
+## macOS workspace update (2026-11-27)
+
+- On Apple Silicon with Python 3.11.6, Node 22.19.0, and Homebrew `ffmpeg-full` 9.0.2, the backend suite passed 5 tests. The optional real Whisper model test was skipped in this run.
+- The tests check H.264 previews with AAC audio when available, silent previews, and MP4 downloads in original and 1080 × 1920 portrait layouts. They exercise both layouts with and without subtitle burn-in and check output dimensions, duration, and audio with ffprobe.
+- The deletion test checks persistence in SQLite, cancellation of pending transcription for the deleted clip, and continued access to the source and an existing export.
+- `npm run build`, `bash -n start.command`, and `git diff --check` passed. The updated layout and subtitle appearance were not reviewed in a browser in this run.
+
+## Linux MVP checks (2026-11-13)
+
+The original MVP ran in a Linux container with Python 3.12, Node, and software FFmpeg.
 
 ## Checks completed
 
 - Dependency installation from the pinned backend manifests, including optional faster-whisper and compatible PyAV 18.1.0.
-- `npm ci` / Vite production build: successful. Production assets are included in this archive for convenience.
+- `npm ci` and the Vite production build succeeded.
 - `RUN_TRANSCRIPTION_TEST=1 python3 -m pytest -q` from the project root: 5 integration/signal tests, including real CPU Whisper inference.
 - Generated video/audio fixtures validate metadata, range-based media serving, manual trim validation, MP4 download, actual output duration/audio via ffprobe, SRT timestamps, and burned-in subtitle export using libass.
 - Audio and cropped-frame chat analysis execute real FFmpeg/OpenCV extraction and produce valid, non-overlapping clip candidates. Flat signals, absent signals and isolated one-second spikes return no candidates.
@@ -25,9 +34,9 @@ Verified 2026-11-13 in a Linux container with Python 3.12, Node, and software FF
 
 - Browser interaction and visual inspection: attempted with Playwright; installed Chromium cannot create its process-singleton socket in this environment (`Operation not permitted`). A browser download fallback also failed. Frontend compilation passed, but no browser workflow or screenshot is claimed.
 - Actual Twitch stream highlight quality: no sample provided. The generated fixture establishes mechanics only.
-- Native Apple Silicon installation, speech accuracy, multilingual fonts, Safari interaction, very large files and 8–10 hour processing performance remain unverified.
+- A clean Apple Silicon installation, speech accuracy, multilingual fonts, Safari interaction, very large files, and 8–10 hour processing performance remain unverified.
 - Optional direct local-path input is deferred. Imports duplicate files; preview and intermediate files require additional disk space.
-- No cleanup/deletion UI, draggable trim timeline, semantic humor detector, OCR, vertical layouts or hardware acceleration in this version.
+- Source and export cleanup, a draggable trim timeline, semantic humor detection, OCR, and hardware acceleration are deferred.
 
 ## Reproduce
 
