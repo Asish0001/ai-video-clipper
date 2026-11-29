@@ -50,3 +50,47 @@ def rank(audio, chat, duration, settings):
         if len(candidates) >= settings['count']:
             break
     return candidates
+
+
+def rank_by_type(candidates, clip_type, model_scores):
+    """Blend peak strength with transcript and measured visual context."""
+    import re
+
+    patterns = {
+        'best': r'\b(finally|first time|never|won|winner|incredible|unbelievable|got it|did it|last second)\b',
+        'funny': r'\b(laugh(?:ing|ter)?|hilarious|funny|jok(?:e|ing)|prank|what is that|what was that|oh my god|no way)\b',
+        'gameplay': r'\b(clutch|knock(?:ed)?|respawn|headshot|squad|boss|ranked|teammate|checkpoint|overtime|round|victory|combo|controller|killstreak|1v[1-9])\b',
+    }
+    reasons = {
+        'best': 'Payoff or surprise in dialogue',
+        'funny': 'Reaction or humor in dialogue',
+        'gameplay': 'Gameplay language in dialogue',
+    }
+    ranked = []
+    for index, candidate in enumerate(candidates):
+        words = ' '.join(c['text'] for c in candidate['transcript']).lower()
+        cues = set(re.findall(patterns[clip_type], words))
+        visual = candidate['visual']
+        motion = visual.get('active_motion', 0)
+        faces = visual.get('face_frames', 0)
+        cuts = visual.get('scene_changes', 0)
+        game_result = re.search(r'\b(victory royale|game over|round won|match point|team eliminated|defeat)\b',
+                                visual.get('screen_text', ''), re.IGNORECASE)
+        visual_fit = {
+            'best': .8 * motion + .15 * min(cuts, 3),
+            'funny': .85 * faces,
+            'gameplay': .8 * motion * (1 - .5 * faces),
+        }[clip_type]
+        score = .45 * candidate['score'] + 1.65 * min(len(cues), 3) + visual_fit
+        if index in model_scores:
+            score += 1.5 * model_scores[index]
+        notes = list(candidate['reasons'])
+        if clip_type == 'gameplay' and game_result:
+            score += 3
+            notes.append('Possible game result on screen')
+        if cues:
+            notes.append(reasons[clip_type])
+        if model_scores.get(index, 0) >= 4:
+            notes.append('Strong match for selected clip type')
+        ranked.append(dict(candidate, score=round(score, 2), reasons=notes))
+    return sorted(ranked, key=lambda candidate: candidate['score'], reverse=True)

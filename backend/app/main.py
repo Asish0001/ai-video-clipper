@@ -1,16 +1,20 @@
 import hashlib
 import json
 import logging
+import mimetypes
 import os
 from pathlib import Path
 import queue
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
 import time
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from typing import Literal
 import uuid
 from contextlib import asynccontextmanager
 
@@ -19,7 +23,12 @@ from fastapi import FastAPI, UploadFile, HTTPException
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
-from .detection import rank
+from .context import DraftInput, TYPE_LABELS, draft_post, grounded_hashtags, judge, model_ready, summary_post
+from .detection import rank, rank_by_type
+from .editor import (
+    Bounds, Caption, EditorEdits, EditorSettings, PostText, Region, clip_captions, portrait_graph,
+    portrait_subtitles, source_captions,
+)
 
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger('clipper')
@@ -30,7 +39,11 @@ DB = ROOT/'clipper.sqlite3'
 TASKS = queue.Queue()
 STOP = threading.Event()
 JOB_LOCK = threading.RLock()
+CARD_MEDIA_LOCK = threading.Lock()
+POST_DRAFT_LOCK = threading.Lock()
 TERMINAL = ('completed','failed','cancelled')
+CLIP_PREVIEW_SECONDS = 30
+POST_DRAFT_VERSION = 2
 
 
 def connect():
@@ -56,6 +69,13 @@ def put(table, data):
     return data
 
 
+def update_clip_record(clip):
+    # Updating in place preserves result order and the current media revision.
+    with connect() as db:
+        db.execute('UPDATE clips SET data=? WHERE id=?', (json.dumps(clip), clip['id']))
+    return clip
+
+
 def get(table, ident):
     with connect() as c:
         row = c.execute(f'SELECT data FROM {table} WHERE id=?',(ident,)).fetchone()
@@ -69,6 +89,28 @@ def all_rows(table):
         return [json.loads(r[0]) for r in c.execute(f'SELECT data FROM {table} ORDER BY rowid DESC')]
 
 
+def file_identity(info):
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+
+
+def local_source_stat(video):
+    name = video['name']
+    try:
+        info = Path(video['path']).stat()
+    except OSError as exc:
+        raise HTTPException(410, f'Original video “{name}” is missing or inaccessible. Restore it or use Open local video again.') from exc
+    if not stat.S_ISREG(info.st_mode) or file_identity(info) != video['source_identity']:
+        raise HTTPException(410, f'Original video “{name}” has changed. Use Open local video again to load it.')
+    return info
+
+
+def source_video(ident):
+    video = get('videos', ident)
+    if video.get('local'):
+        local_source_stat(video)
+    return video
+
+
 def cancelled(jid):
     return STOP.is_set() or get('jobs',jid).get('cancel_requested',False)
 
@@ -78,14 +120,15 @@ def check(jid):
         raise InterruptedError('Cancelled')
 
 
-def stage(jid, state, progress=None):
+def stage(jid, state, progress=None, *, step=None):
     with JOB_LOCK:
         j = get('jobs',jid)
-        j.update(state=state,progress=progress,updated=time.time())
+        j.update(state=state, progress=progress, step=step, updated=time.time())
         put('jobs',j)
 
 
-def run(args, jid=None, cwd=None):
+def run(args, jid=None, cwd=None, timeout=None):
+    deadline = time.monotonic() + timeout if timeout else None
     # stderr goes to disk to avoid pipe deadlocks on long FFmpeg operations.
     with __import__('tempfile').TemporaryFile() as err:
         p = subprocess.Popen(args,stdout=subprocess.PIPE,stderr=err,cwd=cwd)
@@ -95,6 +138,8 @@ def run(args, jid=None, cwd=None):
                     out,_ = p.communicate(timeout=.2)
                     break
                 except subprocess.TimeoutExpired:
+                    if deadline and time.monotonic() >= deadline:
+                        raise RuntimeError("Local processing timed out. Try again.")
                     if jid:
                         check(jid)
             if p.returncode:
@@ -130,19 +175,8 @@ def probe(path,jid=None):
         raise RuntimeError(f'Invalid or unsupported video: {e}')
 
 
-class Region(BaseModel):
-    x: float = Field(ge=0,lt=1)
-    y: float = Field(ge=0,lt=1)
-    width: float = Field(gt=.001,le=1)
-    height: float = Field(gt=.001,le=1)
-    @model_validator(mode='after')
-    def valid(self):
-        if self.x+self.width > 1.000001 or self.y+self.height > 1.000001:
-            raise ValueError('Chat region must be inside video')
-        return self
-
-
 class Settings(BaseModel):
+    clip_type: Literal['best', 'funny', 'gameplay'] = 'best'
     count: int = Field(default=5,ge=1,le=30)
     min_length: float = Field(default=15,ge=1,le=300)
     max_length: float = Field(default=45,ge=1,le=300)
@@ -159,22 +193,30 @@ class Settings(BaseModel):
         return self
 
 
-class Bounds(BaseModel):
-    start: float = Field(ge=0,allow_inf_nan=False)
-    end: float = Field(gt=0,allow_inf_nan=False)
+class PreviewBounds(Bounds):
+    full_selection: bool = False
 
 
-class Caption(BaseModel):
-    start: float = Field(ge=0,allow_inf_nan=False)
-    end: float = Field(gt=0,allow_inf_nan=False)
-    text: str = Field(max_length=2000)
+class LocalVideo(BaseModel):
+    path: str = Field(min_length=1)
 
 
 class Captions(BaseModel):
     captions: list[Caption] = Field(max_length=5000)
 
 
+class ClipDetails(BaseModel):
+    title: str = Field(min_length=1, max_length=100, pattern=r'\S')
+    overview: str = Field(max_length=450)
+
+
+class DraftRequest(BaseModel):
+    retry: bool = False
+    note: str | None = Field(default=None, max_length=500)
+
+
 class ExportOptions(BaseModel):
+    edit: EditorEdits | None = None
     burn: bool = False
     vertical: bool = False
     font_size: int = Field(default=24,ge=12,le=60)
@@ -250,35 +292,343 @@ def cached_signal(v, kind, region, jid):
     return values
 
 
+def extract_audio(video, window, target, jid):
+    run(['ffmpeg', '-v', 'error', '-y', '-ss', str(window['start']), '-i', video['path'],
+         '-t', str(window['end'] - window['start']), '-vn', '-ar', '16000', '-ac', '1',
+         str(target)], jid)
+
+
+def transcribe_candidates(video, candidates, jid):
+    if not video['audio'] or not candidates:
+        return {}
+    results, pending = {}, {}
+    for index, candidate in enumerate(candidates):
+        key = hashlib.sha256(json.dumps(
+            ['transcript-v1', video['id'], candidate['start'], candidate['end'],
+             os.environ.get('WHISPER_MODEL', 'base.en')]
+        ).encode()).hexdigest()
+        cached = ROOT / 'cache' / f'{key}.json'
+        if cached.is_file():
+            results[index] = json.loads(cached.read_text())
+        else:
+            pending[index] = cached
+    if not pending:
+        return results
+    with TemporaryDirectory(dir=ROOT / 'temp') as folder:
+        folder = Path(folder)
+        files = []
+        for index in pending:
+            wav = folder / f'{index}.wav'
+            extract_audio(video, candidates[index], wav, jid)
+            files.append(str(wav))
+        manifest, output = folder / 'batch.json', folder / 'results.json'
+        manifest.write_text(json.dumps(files))
+        run([sys.executable, str(Path(__file__).with_name('transcribe.py')),
+             str(manifest), str(output), '--batch'], jid)
+        for (index, path), cues in zip(pending.items(), json.loads(output.read_text()), strict=True):
+            path.write_text(json.dumps(cues))
+            results[index] = cues
+    return results
+
+
+def read_screen_text(video, candidate, jid):
+    at = min(candidate['end'] - .15, candidate['event'] + .75)
+    with NamedTemporaryFile(suffix='.png', dir=ROOT / 'temp') as frame:
+        run(['ffmpeg', '-v', 'error', '-y', '-ss', str(max(candidate['start'], at)), '-i', video['path'],
+             '-map', '0:v:0', '-frames:v', '1', '-vf', 'scale=720:-2', frame.name], jid, timeout=15)
+        raw = run(['tesseract', frame.name, 'stdout', '--psm', '11'], jid, timeout=8)
+    lines = [' '.join(line.split()) for line in raw.decode(errors='replace').splitlines()]
+    return ' / '.join(line for line in lines if sum(c.isalnum() for c in line) >= 5)[:600]
+
+
+def read_visual_context(video, candidate, region, detector, read_text, jid):
+    import cv2
+
+    width, height = 224, 126
+    raw = run(['ffmpeg', '-v', 'error', '-ss', str(candidate['start']), '-i', video['path'],
+               '-t', str(candidate['end'] - candidate['start']), '-an', '-sn',
+               '-vf', f'fps=2,scale={width}:{height},format=gray', '-f', 'rawvideo', 'pipe:1'], jid)
+    if not raw:
+        return {}
+    frames = np.frombuffer(raw, np.uint8).reshape(-1, height, width).copy()
+    if region:
+        x, box_width = (int(region[key] * width) for key in ('x', 'width'))
+        y, box_height = (int(region[key] * height) for key in ('y', 'height'))
+        frames[:, y:y + box_height, x:x + box_width] = 0
+    changes = [float(cv2.absdiff(a, b).mean()) for a, b in zip(frames, frames[1:])]
+    samples = frames[::4]
+    faces = sum(len(detector.detectMultiScale(frame, scaleFactor=1.15, minNeighbors=4,
+                                             minSize=(18, 18))) > 0 for frame in samples)
+    visual = {'active_motion': round(sum(d > 8 for d in changes) / max(1, len(changes)), 2),
+              'scene_changes': sum(d > 27 for d in changes),
+              'face_frames': round(faces / len(samples), 2)}
+    if read_text:
+        try:
+            visual['screen_text'] = read_screen_text(video, candidate, jid)
+        except (RuntimeError, OSError):
+            pass
+    return visual
+
+
+def rank_candidates(video, settings, audio, chat, jid):
+    import cv2
+
+    pool = min(60, max(settings['count'] + 4, settings['count'] * 2))
+    candidates = rank(audio, chat, video['duration'], dict(settings, count=pool))
+    if not candidates:
+        return [], None
+    stage(jid, 'reading candidate transcripts and frames')
+    warning = None
+    try:
+        tracks = transcribe_candidates(video, candidates, jid)
+    except (RuntimeError, OSError, ValueError) as error:
+        log.warning('Candidate transcription unavailable: %s', error)
+        tracks = {}
+        warning = 'Local Whisper was unavailable. Ranking used the available visual and peak cues.'
+    detector = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
+    read_text = shutil.which('tesseract') is not None
+    for index, candidate in enumerate(candidates):
+        check(jid)
+        candidate['transcript'] = tracks.get(index, [])
+        candidate['has_transcript'] = index in tracks
+        try:
+            candidate['visual'] = read_visual_context(video, candidate, settings['region'], detector, read_text, jid)
+        except (RuntimeError, cv2.error, ValueError):
+            candidate['visual'] = {}
+    stage(jid, 'ranking ' + settings['clip_type'] + ' clips')
+    scores = {}
+    if model_ready(ROOT):
+        for start in range(0, len(candidates), 4):
+            batch = candidates[start:start + 4]
+            try:
+                batch_scores = judge(ROOT, run, jid, batch, settings['clip_type'])
+                scores.update({start + i: score for i, score in batch_scores.items() if 0 <= i < len(batch)})
+            except (RuntimeError, OSError, ValueError) as error:
+                log.warning('Local clip judge unavailable: %s', error)
+                warning = 'Some clips used transcript and visual cues without the local language model.'
+                break
+    return rank_by_type(candidates, settings['clip_type'], scores)[:settings['count']], warning
+
+
+def encode_preview(source, target, jid, segment=None):
+    args = ['ffmpeg', '-v', 'error', '-y']
+    size = '1280:720'
+    if segment:
+        args += ['-ss', str(segment['start'])]
+        size = "'min(1280,iw)':'min(720,ih)'"
+    args += ['-i', source]
+    if segment:
+        args += ['-t', str(segment['end'] - segment['start']), '-pix_fmt', 'yuv420p']
+    args += ['-map', '0:v:0', '-map', '0:a:0?', '-vf',
+             f'scale={size}:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2',
+             '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '25', '-c:a', 'aac',
+             '-movflags', '+faststart', str(target)]
+    run(args, jid)
+
+
+def clip_preview_path(jid):
+    return ROOT / 'cache' / f'clip-preview-{jid}.mp4'
+
+
+def draft_evidence(captions, note):
+    transcript = ' '.join(c['text'].strip() for c in captions if c['text'].strip())
+    return DraftInput(transcript=transcript, note=note)
+
+
+def suggested_post(captions, note='', jid=None, visual=None, details=None):
+    details = details or {}
+    transcript = ' '.join(c['text'].strip() for c in captions if c['text'].strip())
+    clues = ' '.join([transcript, note, (visual or {}).get('screen_text', '')])
+    saved_fallback = summary_post(details.get('title', ''), details.get('overview', ''), clues)
+    # Older clips with a specific saved summary can be filled as soon as their card is opened.
+    if jid is None and not note and saved_fallback:
+        return {'status': 'ready', 'version': POST_DRAFT_VERSION, 'post': saved_fallback}
+    if not (clues.strip() or details.get('overview') or details.get('title')):
+        return {'status': 'needs_note', 'version': POST_DRAFT_VERSION}
+
+    result = None
+    failed = not model_ready(ROOT)
+    if not failed:
+        try:
+            evidence = draft_evidence(captions, note)
+            with POST_DRAFT_LOCK:
+                if jid:
+                    check(jid)
+                def run_draft(args, job_id, timeout):
+                    return run(args, job_id, timeout=min(timeout, 45) if saved_fallback else timeout)
+
+                result = draft_post(ROOT, run_draft, evidence, for_card=True, visual=visual,
+                                    details=details, jid=jid)
+        except InterruptedError:
+            raise
+        except (RuntimeError, OSError, ValueError) as error:
+            failed = True
+            log.warning('Suggested post draft failed: %s', error)
+    result = result or {}
+    generated_details = {key: result[key] for key in ('title', 'overview') if result.get(key)}
+    description, hashtags = result.get('description', ''), result.get('hashtags', '')
+    if description and not hashtags:
+        hashtags = ' '.join(grounded_hashtags(f'{clues} {description} ' + ' '.join(generated_details.values()))[:4])
+    post = {'description': description, 'hashtags': hashtags} if description and hashtags else None
+    post = post or summary_post(generated_details.get('title', ''), generated_details.get('overview', ''), clues)
+    post = post or saved_fallback
+    status = 'ready' if post else 'failed' if failed or description else 'needs_note'
+    return {'status': status, 'version': POST_DRAFT_VERSION, **generated_details,
+            **({'post': post} if post else {})}
+
+
+def fallback_clip_details(record, visual):
+    # Use a short piece of available evidence when local text generation is unavailable.
+    cues = [' '.join(c['text'].split()) for c in record['captions'] if c['text'].strip()]
+    cue = next((text for text in cues if len(text.split()) >= 4), cues[0] if cues else '')
+    screen = visual.get('screen_text', '').split(' / ')[0].strip()
+    evidence = cue or screen
+    if evidence:
+        words = evidence.split()
+        excerpt = ' '.join(words[:25]).rstrip('.!?')[:175]
+        title = ' '.join(words[:8]).rstrip('.!?')[:100]
+        overview = f'The clip includes {"the line" if cue else "the on-screen text"} “{excerpt}”.'
+    else:
+        event = int(record['event'])
+        title = f'{TYPE_LABELS[record["clip_type"]]} at {event // 60}:{event % 60:02}'
+        signals = ' and '.join(reason.rstrip('.').lower() for reason in record['reasons'][:2])
+        overview = f'The clip centers on a peak where {signals}.'
+    return {'title': title, 'overview': overview}
+
+
+def render_card_media(clip, video, asset, jid=None):
+    editor = {'layout': 'full', 'subtitles': True, 'subtitle_style': 'clean', **(clip.get('editor') or {})}
+    layout = {key: editor.get(key) for key in ('layout', 'facecam', 'main')}
+    if layout['layout'] == 'split' and not (layout['facecam'] and layout['main']):
+        layout['layout'] = 'full'
+    is_poster = asset == 'poster.jpg'
+    captions = clip['captions'] if editor['subtitles'] and not is_poster else []
+    signature = [1, clip['id'], clip['start'], clip['end'], layout, captions, editor['subtitle_style']]
+    key = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
+    path = ROOT / 'cache' / f'card-{key}-{asset}'
+    with CARD_MEDIA_LOCK:
+        if jid:
+            check(jid)
+        if path.is_file():
+            return path
+        with TemporaryDirectory(dir=ROOT / 'temp') as folder:
+            folder = Path(folder)
+            target = folder / asset
+            graph = portrait_graph(layout, 360, 640)
+            output = '[vout]'
+            args = ['ffmpeg', '-v', 'error', '-y', '-ss', str(clip['start']), '-i', video['path']]
+            if is_poster:
+                args += ['-frames:v', '1', '-an', '-c:v', 'mjpeg', '-f', 'image2']
+            else:
+                ass = portrait_subtitles(captions, editor['subtitle_style'])
+                if ass:
+                    (folder / 'card.ass').write_text(ass, encoding='utf-8')
+                    graph += ';[vout]ass=filename=card.ass[captioned]'
+                    output = '[captioned]'
+                args += ['-t', str(clip['end'] - clip['start']), '-map', '0:a:0?',
+                         '-r', '24', '-c:v', 'libx264', '-pix_fmt', 'yuv420p',
+                         '-preset', 'ultrafast', '-crf', '27', '-c:a', 'aac', '-movflags', '+faststart']
+            run(args + ['-filter_complex', graph, '-map', output, str(target)], jid, cwd=folder, timeout=90)
+            if not target.is_file() or not target.stat().st_size:
+                raise RuntimeError('No preview frames could be decoded.')
+            target.replace(path)
+    return path
+
+
 def process(j):
     jid=j['id']; check(jid)
     if j['kind']=='inspect':
         stage(jid,'inspecting')
-        v=get('videos',j['video_id']); v.update(probe(v['path'],jid))
+        v=source_video(j['video_id']); v.update(probe(v['path'],jid))
+        if v.get('local'):
+            local_source_stat(v)
+            v['ready'] = True
+            put('videos', v)
+            return
         # Browser-compatible proxy: source remains untouched, audio optional.
         stage(jid,'preparing preview')
         preview=ROOT/'cache'/f'{v["id"]}.mp4'
         try:
-            run(['ffmpeg','-v','error','-y','-i',v['path'],'-map','0:v:0','-map','0:a:0?','-vf','scale=1280:720:force_original_aspect_ratio=decrease,scale=trunc(iw/2)*2:trunc(ih/2)*2','-c:v','libx264','-preset','ultrafast','-crf','25','-c:a','aac','-movflags','+faststart',str(preview)],jid)
+            encode_preview(v['path'], preview, jid)
             v.update(ready=True,preview=str(preview)); put('videos',v)
         except BaseException:
             preview.unlink(missing_ok=True); raise
+    elif j['kind']=='preview':
+        stage(jid, 'preparing clip preview')
+        v = source_video(j['video_id'])
+        target = clip_preview_path(jid)
+        try:
+            encode_preview(v['path'], target, jid, j['segment'])
+            probe(target, jid)
+            with JOB_LOCK:
+                check(jid)
+                local_source_stat(v)
+                v = get('videos', v['id'])
+                previous = v.get('clip_preview')
+                v['clip_preview'] = dict(id=jid, **j['segment'])
+                put('videos', v)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+        if previous:
+            clip_preview_path(previous['id']).unlink(missing_ok=True)
     elif j['kind']=='analyze':
-        v=get('videos',j['video_id']); s=j['settings']; audio=chat=None
+        v=source_video(j['video_id']); s={'clip_type': 'best', **j['settings']}; audio=chat=None
         if v['audio'] and s['audio_weight']>0:
             stage(jid,'analyzing audio'); audio=cached_signal(v, 'audio', None, jid)
         if s['region'] and s['chat_weight']>0:
             stage(jid,'analyzing chat'); chat=cached_signal(v, 'chat', s['region'], jid)
-        stage(jid,'ranking'); check(jid)
-        for candidate in rank(audio,chat,v['duration'],s):
-            put('clips',dict(id=uuid.uuid4().hex,video_id=v['id'],job_id=jid,captions=[],revision=0,**candidate))
+        ranked, warning = rank_candidates(v, s, audio, chat, jid)
+        records = []
+        can_draft = model_ready(ROOT)
+        total = len(ranked)
+        for index, candidate in enumerate(ranked, 1):
+            check(jid)
+            segments = candidate.pop('transcript')
+            has_transcript = candidate.pop('has_transcript')
+            visual = candidate.pop('visual')
+            captions = clip_captions(segments, 0, candidate['end'] - candidate['start'])
+            record = dict(id=uuid.uuid4().hex, video_id=v['id'], job_id=jid,
+                          clip_type=s['clip_type'], captions=captions, revision=0, **candidate)
+            if has_transcript:
+                offset = candidate['start']
+                record.update(transcribed=True, source_captions=[
+                    dict(c, start=c['start'] + offset, end=c['end'] + offset) for c in captions
+                ])
+            record.update(fallback_clip_details(record, visual))
+            if can_draft:
+                stage(jid, 'writing TikTok post drafts', step={'current': index, 'total': total})
+            details = {field: record[field] for field in ('title', 'overview')}
+            draft = suggested_post(captions, jid=jid, visual=visual, details=details)
+            record['suggested_post'] = draft
+            record['visual_context'] = visual
+            record.update({key: draft[key] for key in ('title', 'overview') if draft.get(key)})
+            records.append(record)
+        for index, record in enumerate(records, 1):
+            check(jid)
+            stage(jid, 'preparing previews', step={'current': index, 'total': total})
+            try:
+                render_card_media(record, v, 'poster.jpg', jid)
+            except InterruptedError:
+                raise
+            except (OSError, RuntimeError) as error:
+                log.warning('Could not prepare a clip poster: %s', error)
+        with JOB_LOCK:
+            check(jid)
+            current = get('jobs', jid)
+            current.update(state='completed', progress=1, step=None, updated=time.time(),
+                           result_count=len(records), warning=warning)
+            with connect() as db:
+                db.executemany('INSERT INTO clips VALUES (?,?)',
+                               ((record['id'], json.dumps(record)) for record in reversed(records)))
+                db.execute('UPDATE jobs SET data=? WHERE id=?', (json.dumps(current), jid))
     elif j['kind']=='transcribe':
-        stage(jid,'transcribing'); clip=j['clip']; v=get('videos',clip['video_id'])
+        stage(jid,'transcribing'); clip=j['clip']; v=source_video(clip['video_id'])
         if not v['audio']: raise RuntimeError('This video has no audio track. You can still edit captions manually.')
         wav=ROOT/'temp'/f'{jid}.wav'
         transcript=ROOT/'temp'/f'{jid}.json'
         try:
-            run(['ffmpeg','-v','error','-y','-ss',str(clip['start']),'-i',v['path'],'-t',str(clip['end']-clip['start']),'-vn','-ar','16000','-ac','1',str(wav)],jid)
+            extract_audio(v, clip, wav, jid)
             run([sys.executable,str(Path(__file__).with_name('transcribe.py')),str(wav),str(transcript)],jid)
             segments=json.loads(transcript.read_text())
             captions=[]; length=clip['end']-clip['start']
@@ -290,17 +640,31 @@ def process(j):
             with JOB_LOCK:
                 check(jid)
                 current=get('clips',clip['id'])
-                if current['revision']!=clip['revision']: raise RuntimeError('Clip changed during transcription. Transcribe again for the new boundaries.')
-                current['captions']=captions; put('clips',current)
+                if source_captions(current) != source_captions(clip):
+                    raise RuntimeError('Captions were edited during transcription. Saved edits were kept.')
+                absolute = [
+                    dict(c, start=c['start'] + clip['start'], end=c['end'] + clip['start'])
+                    for c in captions
+                ]
+                current.pop('suggested_post', None)
+                current.update(source_captions=absolute, transcribed=True,
+                               captions=clip_captions(absolute, current['start'], current['end']),
+                               revision=current['revision'] + 1)
+                put('clips', current)
         finally:
             wav.unlink(missing_ok=True)
             transcript.unlink(missing_ok=True)
     elif j['kind']=='export':
-        stage(jid,'exporting'); clip=j['clip']; options=j['options']; v=get('videos',clip['video_id'])
-        target=ROOT/'exports'/f'{jid}.mp4'; sub=ROOT/'temp'/f'{jid}.srt'
+        stage(jid,'exporting'); clip=j['clip']; options=j['options']; v=source_video(clip['video_id'])
+        target = ROOT / 'exports' / f'{jid}.mp4'
+        editor = options.get('editor')
+        sub = ROOT / 'temp' / f'{jid}{".ass" if editor else ".srt"}'
         try:
             args=['ffmpeg','-v','error','-y','-ss',str(clip['start']),'-i',v['path'],'-t',str(clip['end']-clip['start']),'-map','0:a:0?']
-            if options.get('vertical', False):
+            subtitle_filter = None
+            if editor:
+                vf = [portrait_graph(editor)]
+            elif options.get('vertical', False):
                 vf = [
                     '[0:v]split=2[bg][fg];'
                     '[bg]scale=1080:1920:force_original_aspect_ratio=increase,'
@@ -310,7 +674,7 @@ def process(j):
                 ]
             else:
                 vf = ['scale=trunc(iw/2)*2:trunc(ih/2)*2']
-            if options['burn']:
+            if options['burn'] and not editor:
                 if not clip['captions']: raise RuntimeError('Add or generate captions before exporting with subtitles.')
                 # Strip subtitle control syntax; text remains literal in generated SRT.
                 safe=[dict(c,text=re.sub(r'[{}<>\\]','',c['text'])) for c in clip['captions']]
@@ -318,19 +682,20 @@ def process(j):
                 color=options['color'].lstrip('#'); color=color[4:6]+color[2:4]+color[0:2]
                 align={'bottom':2,'middle':5,'top':8}[options['position']]
                 style=f'FontSize={options["font_size"]},PrimaryColour=&H00{color},Outline=2,BorderStyle={3 if options["background"] else 1},Alignment={align},MarginV=24'
+                subtitle_filter = f"subtitles=filename='{sub.name}':force_style='{style}'"
                 if not options.get('vertical', False):
-                    vf.append(f"subtitles=filename='{sub.name}':force_style='{style}'")
-            if options.get('vertical', False):
+                    vf.append(subtitle_filter)
+            if editor and options['burn']:
+                ass = portrait_subtitles(clip['captions'], editor['subtitle_style'])
+                if ass:
+                    sub.write_text(ass, encoding='utf-8')
+                    subtitle_filter = f"ass=filename='{sub.name}'"
+            if editor or options.get('vertical', False):
                 graph = vf[0]
-
-                if options['burn']:
-                    graph += (
-                        f";[vout]subtitles=filename='{sub.name}':"
-                        f"force_style='{style}'[final]"
-                    )
+                output_label = '[vout]'
+                if subtitle_filter:
+                    graph += f';[vout]{subtitle_filter}[final]'
                     output_label = '[final]'
-                else:
-                    output_label = '[vout]'
                 args += [
                     '-filter_complex', graph,
                     '-map', output_label
@@ -338,6 +703,8 @@ def process(j):
             else:
                 args += ['-map', '0:v:0', '-vf', ','.join(vf)]
 
+            if editor:
+                args += ['-pix_fmt', 'yuv420p']
             args += ['-c:v','libx264',
                      '-preset','fast',
                      '-crf','20',
@@ -348,7 +715,10 @@ def process(j):
             metadata=probe(target,jid)
             check(jid)
 
-            put('exports',dict(id=jid,clip_id=clip['id'],video_id=v['id'],path=str(target),created=time.time(),metadata=metadata,options=options,start=clip['start'],end=clip['end']))
+            put('exports', dict(id=jid, clip_id=clip['id'], video_id=v['id'], path=str(target),
+                                created=time.time(), metadata=metadata, options=options,
+                                start=clip['start'], end=clip['end'], title=saved_clip_title(clip),
+                                render_key=portrait_export_key(clip, options)))
         except BaseException:
             target.unlink(missing_ok=True); raise
         finally:
@@ -360,12 +730,25 @@ def worker():
         try: jid=TASKS.get(timeout=.3)
         except queue.Empty: continue
         try:
-            process(get('jobs',jid)); check(jid); stage(jid,'completed',1)
+            process(get('jobs', jid))
+            with JOB_LOCK:
+                if get('jobs', jid)['state'] not in TERMINAL:
+                    check(jid)
+                    stage(jid, 'completed', 1)
         except InterruptedError:
             stage(jid,'cancelled')
         except Exception as e:
             log.exception('Job %s failed',jid)
-            j=get('jobs',jid); j.update(state='failed',error=str(e)); put('jobs',j)
+            j=get('jobs',jid)
+            detail = e.detail if isinstance(e, HTTPException) else str(e)
+            video_id = j.get('video_id') or j.get('clip', {}).get('video_id')
+            if video_id and not isinstance(e, HTTPException):
+                try:
+                    source_video(video_id)
+                except HTTPException as source_error:
+                    if source_error.status_code == 410:
+                        detail = source_error.detail
+            j.update(state='failed',error=detail); put('jobs',j)
         finally: TASKS.task_done()
 
 
@@ -394,7 +777,15 @@ def health():
 
 @app.get('/api/workspace')
 def workspace():
-    return dict(videos=[{k:v for k,v in row.items() if k not in ('path','preview')} for row in all_rows('videos')],clips=all_rows('clips'),jobs=all_rows('jobs'),exports=[{k:v for k,v in row.items() if k!='path'} for row in all_rows('exports')])
+    videos = []
+    for video in all_rows('videos'):
+        if video.get('local'):
+            try:
+                local_source_stat(video)
+            except HTTPException as exc:
+                video['source_error'] = exc.detail
+        videos.append({k: v for k, v in video.items() if k not in ('path', 'preview', 'source_identity')})
+    return dict(videos=videos,clips=all_rows('clips'),jobs=all_rows('jobs'),exports=[{k:v for k,v in row.items() if k!='path'} for row in all_rows('exports')])
 
 @app.post('/api/videos')
 def upload(file: UploadFile):
@@ -406,22 +797,161 @@ def upload(file: UploadFile):
     put('videos',dict(id=ident,name=file.filename or 'Video',path=str(path),ready=False,created=time.time()))
     return submit('inspect',video_id=ident)
 
+@app.post('/api/videos/local')
+def open_local_video(data: LocalVideo):
+    try:
+        path = Path(data.path).expanduser()
+        if not path.is_absolute():
+            raise HTTPException(422, 'Enter the full path to a video file.')
+        path = path.resolve(strict=True)
+        info = path.stat()
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise HTTPException(422, 'Video file not found or inaccessible. Check the full path and try again.') from exc
+    if not stat.S_ISREG(info.st_mode):
+        raise HTTPException(422, 'Choose a regular video file.')
+    if path.is_relative_to(ROOT):
+        raise HTTPException(422, 'Choose an original outside the Clipper workspace so workspace cleanup cannot remove it.')
+    ident = uuid.uuid4().hex
+    put('videos', dict(id=ident, name=path.name, path=str(path), local=True,
+                       source_identity=file_identity(info), ready=False, created=time.time()))
+    return submit('inspect', video_id=ident)
+
 @app.get('/api/videos/{ident}/media')
 def media(ident:str):
     v=get('videos',ident)
+    info = local_source_stat(v) if v.get('local') else None
     if not v.get('ready'): raise HTTPException(409,'Preview is not ready')
+    if info:
+        media_type, _ = mimetypes.guess_type(v['path'])
+        if not media_type or not media_type.startswith('video/'):
+            media_type = 'application/octet-stream'
+        return FileResponse(v['path'], media_type=media_type, stat_result=info,
+                            headers={'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'})
     return FileResponse(v['preview'],media_type='video/mp4')
+
+@app.get('/api/videos/{ident}/still')
+def still_frame(ident: str, time: float = 0):
+    video = source_video(ident)
+    if not video.get('ready'):
+        raise HTTPException(409, 'Wait for inspection to complete')
+    if not 0 <= time < video['duration']:
+        raise HTTPException(422, 'Choose a time inside the video.')
+    try:
+        image = run(['ffmpeg', '-v', 'error', '-ss', str(time), '-i', video['path'],
+                     '-map', '0:v:0', '-frames:v', '1', '-vf', 'scale=720:-2',
+                     '-c:v', 'mjpeg', '-f', 'image2pipe', 'pipe:1'], timeout=15)
+    except RuntimeError as error:
+        raise HTTPException(422, 'A still frame could not be decoded at that time.') from error
+    if not image:
+        raise HTTPException(422, 'A still frame could not be decoded at that time.')
+    return Response(image, media_type='image/jpeg', headers={'Cache-Control': 'no-store'})
+
+
+@app.post('/api/post-draft')
+def post_draft(data: DraftInput):
+    if not model_ready(ROOT):
+        return {'status': 'model_missing'}
+    try:
+        with POST_DRAFT_LOCK:
+            result = draft_post(ROOT, run, data)
+    except (RuntimeError, OSError, ValueError) as error:
+        log.warning('Local post draft failed: %s', error)
+        raise HTTPException(503, 'The local draft could not be generated. Try again.') from error
+    return {'status': 'ready', 'post': result} if result else {'status': 'needs_note'}
+
+
+@app.get('/api/clips/{ident}/card-media/{asset}')
+def card_media(ident: str, asset: Literal['poster.jpg', 'preview.mp4']):
+    clip = get('clips', ident)
+    video = source_video(clip['video_id'])
+    try:
+        path = render_card_media(clip, video, asset)
+    except (RuntimeError, OSError) as error:
+        log.warning('Card media failed: %s', error)
+        raise HTTPException(422, 'The portrait preview could not be prepared.') from error
+    media_type = 'image/jpeg' if asset == 'poster.jpg' else 'video/mp4'
+    return FileResponse(path, media_type=media_type, headers={'Cache-Control': 'no-cache'})
+
+
+@app.post('/api/clips/{ident}/suggested-post')
+def get_suggested_post(ident: str, data: DraftRequest | None = None):
+    data = data or DraftRequest()
+    clip = get('clips', ident)
+    editor = clip.get('editor') or {}
+    if editor.get('post') is not None:
+        return {'status': 'ready', 'post': editor['post']}
+    cached = clip.get('suggested_post') or {}
+    post = cached.get('post') or {}
+    if not data.retry and data.note is None:
+        if post.get('description') and post.get('hashtags'):
+            return cached
+        if cached.get('version') == POST_DRAFT_VERSION:
+            return cached
+    note = data.note.strip() if data.note is not None else editor.get('note', '')
+    details = {field: clip.get(field) or cached.get(field) or '' for field in ('title', 'overview')}
+    draft = suggested_post(clip['captions'], note, visual=clip.get('visual_context'), details=details)
+    if draft['status'] != 'ready' and post:
+        draft['post'] = post
+    with JOB_LOCK:
+        current = get('clips', ident)
+        current_editor = current.get('editor') or {}
+        if current_editor.get('post') is not None:
+            return {'status': 'ready', 'post': current_editor['post']}
+        if current['revision'] != clip['revision'] or current_editor.get('note', '') != editor.get('note', ''):
+            raise HTTPException(409, 'The clip changed while drafting. Try again.')
+        current['suggested_post'] = draft
+        for key in ('title', 'overview'):
+            if draft.get(key) and key not in current:
+                current[key] = draft[key]
+        if data.note is not None:
+            current['editor'] = EditorSettings.model_validate({**current_editor, 'note': note}).model_dump()
+        update_clip_record(current)
+    return draft
+
+
+@app.post('/api/videos/{ident}/clip-preview')
+def request_clip_preview(ident: str, selection: PreviewBounds):
+    with JOB_LOCK:
+        video = source_video(ident)
+        if not video.get('local') or not video.get('ready'):
+            raise HTTPException(409, 'Open a local video before requesting a clip preview.')
+        bounds(video, selection)
+        end = selection.end if selection.full_selection else min(
+            selection.end, selection.start + CLIP_PREVIEW_SECONDS
+        )
+        segment = dict(start=selection.start, end=min(end, video['duration']))
+        if segment['end'] <= segment['start']:
+            raise HTTPException(422, 'Choose a preview start before the end of the video.')
+        current = video.get('clip_preview')
+        if current and all(current[k] == value for k, value in segment.items()) and clip_preview_path(current['id']).exists():
+            return get('jobs', current['id'])
+        if any(job['kind'] == 'preview' and job.get('video_id') == ident and job['state'] not in TERMINAL
+               for job in all_rows('jobs')):
+            raise HTTPException(409, 'A clip preview is already being prepared for this video.')
+        return submit('preview', video_id=ident, segment=segment)
+
+@app.get('/api/videos/{ident}/clip-preview/{preview_id}')
+def clip_preview_media(ident: str, preview_id: str):
+    video = source_video(ident)
+    current = video.get('clip_preview')
+    if not current or current['id'] != preview_id:
+        raise HTTPException(404, 'Clip preview is no longer available. Generate it again.')
+    path = clip_preview_path(preview_id)
+    if not path.is_file():
+        raise HTTPException(404, 'Clip preview is missing. Generate it again.')
+    return FileResponse(path, media_type='video/mp4', headers={'Cache-Control': 'no-store'})
 
 @app.post('/api/videos/{ident}/analyze')
 def analyze(ident:str,settings:Settings):
-    v=get('videos',ident)
-    if not v.get('ready'): raise HTTPException(409,'Wait for inspection to complete')
-    v['settings']=settings.model_dump(); put('videos',v)
-    return submit('analyze',video_id=ident,settings=settings.model_dump())
+    with JOB_LOCK:
+        v=source_video(ident)
+        if not v.get('ready'): raise HTTPException(409,'Wait for inspection to complete')
+        v['settings']=settings.model_dump(); put('videos',v)
+        return submit('analyze',video_id=ident,settings=settings.model_dump())
 
 @app.post('/api/videos/{ident}/clips')
 def manual(ident:str,b:Bounds):
-    v=get('videos',ident)
+    v=source_video(ident)
     if not v.get('ready'): raise HTTPException(409,'Video is not ready')
     bounds(v,b)
     return put('clips',dict(id=uuid.uuid4().hex,video_id=ident,start=b.start,end=b.end,event=None,score=None,reasons=['Manual clip'],captions=[],revision=0))
@@ -440,31 +970,186 @@ def delete_clip(ident:str):
 
 @app.patch('/api/clips/{ident}')
 def trim(ident:str,b:Bounds):
-    clip=get('clips',ident); bounds(get('videos',clip['video_id']),b)
-    if clip['start']!=b.start or clip['end']!=b.end:
-        clip.update(start=b.start,end=b.end,captions=[],revision=clip['revision']+1)
-    return put('clips',clip)
+    with JOB_LOCK:
+        clip = get('clips', ident)
+        bounds(get('videos', clip['video_id']), b)
+        if clip['start'] != b.start or clip['end'] != b.end:
+            track = source_captions(clip) if 'editor' in clip else []
+            clip.pop('suggested_post', None)
+            clip.update(start=b.start, end=b.end, source_captions=track,
+                        captions=clip_captions(track, b.start, b.end), revision=clip['revision'] + 1)
+        return put('clips', clip)
+
+
+def validate_captions(track, duration):
+    last = 0
+    for c in track:
+        if not last <= c['start'] < c['end'] <= duration + .001:
+            raise HTTPException(422, 'Captions must be ordered, non-overlapping and inside the video range.')
+        last = c['end']
+
 
 @app.put('/api/clips/{ident}/captions')
 def captions(ident:str,data:Captions):
-    clip=get('clips',ident); length=clip['end']-clip['start']
-    result=[c.model_dump() for c in data.captions]
-    last=0
-    for c in result:
-        if not last <= c['start'] < c['end'] <= length+.001: raise HTTPException(422,'Captions must be ordered, non-overlapping and inside the clip')
-        last=c['end']
-    clip['captions']=result; clip['revision']+=1
-    return put('clips',clip)
+    with JOB_LOCK:
+        clip = get('clips', ident)
+        result = [c.model_dump() for c in data.captions]
+        validate_captions(result, clip['end'] - clip['start'])
+        start = clip['start']
+        if clip['captions'] != result:
+            clip.pop('suggested_post', None)
+        clip.update(captions=result, revision=clip['revision'] + 1,
+                    source_captions=[dict(c, start=c['start'] + start, end=c['end'] + start)
+                                     for c in result])
+        return put('clips', clip)
+
+
+def save_editor(clip, video, edit):
+    bounds(video, edit)
+    track = source_captions(clip)
+    if edit.source_captions is not None:
+        track = [c.model_dump() for c in edit.source_captions]
+        validate_captions(track, video['duration'])
+    captions = clip_captions(track, edit.start, edit.end)
+    if (clip['captions'] != captions or (clip.get('editor') or {}).get('note', '') != edit.editor.note):
+        clip.pop('suggested_post', None)
+    clip.update(start=edit.start, end=edit.end, editor=edit.editor.model_dump(),
+                source_captions=track, captions=captions,
+                revision=clip['revision'] + 1)
+    return put('clips', clip)
+
+
+@app.put('/api/clips/{ident}/details')
+def edit_clip_details(ident: str, details: ClipDetails):
+    with JOB_LOCK:
+        clip = get('clips', ident)
+        clip.update(title=details.title.strip(), overview=details.overview.strip())
+        return update_clip_record(clip)
+
+
+@app.put('/api/clips/{ident}/post-text')
+def save_post_text(ident: str, post: PostText):
+    with JOB_LOCK:
+        clip = get('clips', ident)
+        editor = EditorSettings.model_validate(clip.get('editor') or {})
+        clip['editor'] = {**editor.model_dump(), 'post': post.model_dump()}
+        return update_clip_record(clip)
+
+
+@app.put('/api/clips/{ident}/editor')
+def edit_clip(ident: str, edit: EditorEdits):
+    with JOB_LOCK:
+        clip = get('clips', ident)
+        return save_editor(clip, get('videos', clip['video_id']), edit)
+
 
 @app.get('/api/clips/{ident}/subtitles')
 def subtitles(ident:str):
     return Response(srt(get('clips',ident)['captions']),media_type='application/x-subrip',headers={'Content-Disposition':f'attachment; filename="{ident}.srt"'})
 
+
 @app.post('/api/clips/{ident}/transcribe')
-def transcribe(ident:str): return submit('transcribe',clip=get('clips',ident))
+def transcribe(ident: str, automatic: bool = False):
+    with JOB_LOCK:
+        clip = get('clips', ident)
+        video = source_video(clip['video_id'])
+        if automatic and (not video['audio'] or clip.get('transcribed') or source_captions(clip)):
+            return None
+        for job in all_rows('jobs'):
+            if job['kind'] == 'transcribe' and job['clip']['id'] == ident:
+                if automatic or job['state'] not in TERMINAL:
+                    return job
+        return submit('transcribe', clip=clip)
+
+
+def portrait_options(editor):
+    return {'editor': {key: editor[key] for key in ('layout', 'facecam', 'main', 'subtitle_style')},
+            'vertical': True, 'burn': editor['subtitles']}
+
+
+def tiktok_options(clip):
+    defaults = EditorSettings().model_dump()
+    return portrait_options({**defaults, **(clip.get('editor') or {})})
+
+
+def portrait_export_key(clip, options):
+    editor = options.get('editor')
+    if not editor or not options.get('vertical'):
+        # Older vertical exports used a different framing filter.
+        return None
+    layout = editor['layout']
+    regions = [editor.get(key) for key in ('facecam', 'main')] if layout == 'split' else []
+    burn = bool(options.get('burn'))
+    if burn and 'captions' not in clip:
+        return None
+    regions = [{name: float(value) for name, value in region.items()} if region else None for region in regions]
+    signature = [clip['video_id'], float(clip['start']), float(clip['end']), layout, regions,
+                 burn, editor['subtitle_style'], clip['captions'] if burn else None]
+    return hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
+
+
+def existing_tiktok_export(clip, render):
+    key = portrait_export_key(clip, render)
+    matching_jobs = [
+        job for job in all_rows('jobs')
+        if job.get('kind') == 'export' and job.get('clip', {}).get('id') == clip['id']
+        and (job.get('render_key') or portrait_export_key(job['clip'], job.get('options', {}))) == key
+    ]
+    for file in all_rows('exports'):
+        if file['clip_id'] != clip['id'] or not Path(file['path']).is_file():
+            continue
+        file_key = file.get('render_key')
+        if not file_key:
+            # For exports saved before render keys, a job supplies the original subtitle track.
+            if any(job['id'] == file['id'] for job in matching_jobs):
+                file_key = key
+            else:
+                file_key = portrait_export_key(file, file.get('options', {}))
+        if file_key == key:
+            return file, None
+    active = next((job for job in matching_jobs
+                   if job['state'] not in TERMINAL and not job.get('cancel_requested')), None)
+    failed = next((job for job in matching_jobs if job['state'] == 'failed'
+                   and job.get('purpose') == 'tiktok'), None)
+    return None, active or failed
+
+
+@app.get('/api/clips/{ident}/tiktok-export')
+def tiktok_export_status(ident: str):
+    clip = get('clips', ident)
+    file, job = existing_tiktok_export(clip, tiktok_options(clip))
+    if file:
+        return {'state': 'completed', 'export_id': file['id']}
+    return {'state': job['state'] if job else 'idle'}
+
 
 @app.post('/api/clips/{ident}/export')
-def export(ident:str,options:ExportOptions): return submit('export',clip=get('clips',ident),options=options.model_dump())
+def export(ident: str, options: ExportOptions, tiktok: bool = False):
+    with JOB_LOCK:
+        clip = get('clips', ident)
+        render = options.model_dump(exclude={'edit'})
+        if options.edit:
+            render.update(portrait_options(options.edit.editor.model_dump()))
+        elif tiktok:
+            render.update(tiktok_options(clip))
+        elif not options.model_fields_set and clip.get('editor'):
+            render.update(portrait_options(clip['editor']))
+        editor = render.get('editor')
+        if editor and editor['layout'] == 'split' and not (editor['facecam'] and editor['main']):
+            raise HTTPException(422, 'Select both the facecam and main video regions before exporting.')
+        if options.edit:
+            clip = save_editor(clip, source_video(clip['video_id']), options.edit)
+        if tiktok:
+            file, job = existing_tiktok_export(clip, render)
+            if file:
+                return dict(id=file['id'], kind='export', state='completed', clip=clip,
+                            options=render, purpose='tiktok')
+            if job and job['state'] not in TERMINAL:
+                return job
+        source_video(clip['video_id'])
+        return submit('export', clip=clip, options=render, render_key=portrait_export_key(clip, render),
+                      **({'purpose': 'tiktok'} if tiktok else {}))
+
 
 @app.post('/api/jobs/{ident}/cancel')
 def cancel(ident:str):
@@ -473,10 +1158,25 @@ def cancel(ident:str):
         if j['state'] not in TERMINAL: j['cancel_requested']=True; put('jobs',j)
         return j
 
+def saved_clip_title(clip):
+    return clip.get('title') or (clip.get('suggested_post') or {}).get('title')
+
+
 @app.get('/api/exports/{ident}/download')
 def download(ident:str):
-    e=get('exports',ident)
-    return FileResponse(e['path'],media_type='video/mp4',filename=f'clip-{ident[:8]}.mp4')
+    file = get('exports', ident)
+    title = file.get('title')
+    try:
+        title = saved_clip_title(get('clips', file['clip_id'])) or title
+    except HTTPException as error:
+        if error.status_code != 404:
+            raise
+    stem = re.sub(r'[\x00-\x1f\x7f<>:"/\\|?*]+', '-', title or '').strip(' .-')
+    if stem.lower().endswith('.mp4'):
+        stem = stem[:-4].rstrip(' .')
+    stem = stem.encode('utf-8')[:200].decode('utf-8', errors='ignore').rstrip(' .')
+    return FileResponse(file['path'], media_type='video/mp4',
+                        filename=f'{stem or "clip-" + ident[:8]}.mp4')
 
 DIST=Path(__file__).resolve().parents[2]/'frontend'/'dist'
 if DIST.exists(): app.mount('/',StaticFiles(directory=DIST,html=True),name='frontend')

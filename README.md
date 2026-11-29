@@ -1,6 +1,6 @@
 # AI Video Clipper
 
-A personal local video workspace: upload → analyze audio and optional visible chat → review or manually trim → caption → export MP4 and SRT. React/Vite frontend, FastAPI backend, SQLite persistence, FFmpeg media processing, NumPy activity scoring, OpenCV chat differences, optional faster-whisper speech recognition. No accounts, paid services, or cloud processing.
+A local video workspace for turning streams into portrait clips. Generate clips by type, trim and caption them, draft TikTok text, and export MP4 and SRT. Video, transcript, and note processing all run on your computer.
 
 ## First-time setup — macOS Apple Silicon
 
@@ -25,25 +25,53 @@ The first automatic transcription downloads the `base.en` Whisper model (interne
 
 Dependencies are pinned in manifests and `frontend/package-lock.json`. PyAV is pinned below 19 because faster-whisper 1.2.1 uses a decoder option removed in PyAV 19. See [VERIFICATION.md](VERIFICATION.md) for the tested environments and commands.
 
-## Use
+## Local drafting model
 
-1. Use **Import video** in the workspace header, or choose an existing video from the **Source** menu. Inspection validates the file with ffprobe, stores metadata, and builds a browser preview with H.264 video and AAC audio when the source has an audio track. Preparing the preview can take time.
-2. Optional: press **Select chat region**, drag on the video itself, then **Done selecting**. Selection coordinates are normalized to the source rectangle. The video container keeps the source aspect ratio; no letterboxed padding participates in the selection. Clear the region to analyze audio only.
-3. Set the suggestion count, clip length range, and sensitivity, then select **Find highlights**. Open **Advanced settings** to change how much time to include before and after an event. With a chat region selected, you can also adjust the audio and chat weighting. Follow the job in **Processing**. A flat signal may return zero candidates.
-4. Select a suggestion or **Manual clip**. Edit start/end seconds and **Save trim**. **Play selection** seeks to its start and stops at its end; browser preview stopping has normal timeupdate granularity. The actual MP4 trim is re-encoded precisely by FFmpeg.
-5. Transcribe on demand or add captions manually. Caption times are seconds relative to the clip, ordered and non-overlapping. Save edits before downloading SRT. Changing the clip boundaries clears captions to prevent stale timing. Live styling is an approximation of the final libass render; export a short sample to confirm appearance.
-6. To export a portrait MP4, enable **TikTok Vertical (9:16)**. This centers the clip at its original aspect ratio on a blurred 1080 × 1920 background. To include visible captions, enable **Burn subtitles into MP4** and choose the font size, color, background, and position. **Export MP4** saves the current captions, takes a snapshot of the clip and options, and queues the export. Download completed files from **Export history**.
+Install llama.cpp for original TikTok drafts and model-assisted clip ranking. The download is about 2.5 GB and is reused after setup. The app never sends media, transcripts, or notes to the model host.
 
-A list of recent jobs shows stage, errors, and cancellation. All videos, clips, jobs, captions, and export records persist across refreshes/restarts. Repeated analyses retain earlier suggestions so you can compare settings; scores compare activity, not humor probability.
+```bash
+brew install llama.cpp
+mkdir -p backend/data/models
+curl -fL 'https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/1872720/Qwen3-4B-Instruct-2507-Q4_K_M.gguf' \
+  -o backend/data/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
+```
 
-Use **Delete** beside a suggested moment or manual clip to remove it and its captions from the workspace. Deletion persists across restarts; source videos and existing MP4 exports are kept. Any pending transcription for that clip is cancelled.
+The app also accepts a compatible local GGUF through the `CLIPPER_TEXT_MODEL` environment variable. Without the local model, clips still rank using available transcript and visual cues, and you can write post text manually. If Tesseract is installed, ranking can use text detected in candidate frames, such as an end-of-round screen.
+
+## Workflow
+
+### Generate clips
+
+1. **Upload video**, **Open local video** with a full path, or choose an existing source. Opening a local file reads the original in place.
+2. Choose **Best moments**, **Funny reactions**, or **Gameplay highlights**, then click **Generate clips**. Clipper finds candidate peaks in the audio and optional visible chat, then ranks them using the selected type, Whisper transcripts, motion, and available visual cues. Open **Advanced** to change detection settings or mark the chat region on a still. Progress, Cancel, and Retry appear below **Generate clips**.
+3. **Suggested moments** shows a playable 9:16 preview, source timestamps, an overview, and TikTok post text when a draft is available. Use **Edit details** to save a title or overview change. New generations keep earlier suggestions.
+
+### Edit a clip
+
+Use **Edit clip** to drag the trim handles or enter exact timestamps. Open **Framing** to choose **Full Frame** or place **Facecam + Main Video** regions. The editor preserves previously saved split layouts.
+
+Subtitle timings stay anchored to the source as you change the trim. Correct subtitles, pick a style, and use **Show subtitles** to control their visibility in the preview and MP4. **Download SRT** uses the saved trim and caption track. Click **Save edits** to apply your changes. **Generate clip preview** creates a compatible excerpt when the browser cannot play a local source.
+
+### Prepare a TikTok post
+
+Open **Prepare TikTok post** to check the preview and edit the caption and hashtags in one box. **Save caption** keeps your edits. Clipper fills missing drafts on older cards as you view them, using the saved title and overview when they contain enough context. Use **Retry** after a draft error or **Add context** when a short note would clarify the clip.
+
+**Prepare MP4** renders a 1080 × 1920 video on demand with the saved trim, framing, and subtitles. Open the dialog again to use an existing matching export. Changing a saved media setting makes the updated clip available to prepare. Finished files stay in **Export history**.
+
+Once the MP4 is ready, **Download MP4** uses the clip title as the filename when one is saved. **Copy caption & hashtags** puts the tags on the very next line. **Open TikTok Studio** takes you to the manual upload page.
+
+TikTok Inbox upload requires a registered developer app with the Content Posting API enabled, approval for `video.upload`, and authorization from the target TikTok account through OAuth. [TikTok’s Upload API prerequisites](https://developers.tiktok.com/docs/en/content-posting-api-get-started-upload-content)
+
+**Delete** removes the clip and its captions and cancels any pending transcription for that clip. Its source video and existing MP4 exports stay available.
 
 ## Architecture and storage
 
 - `backend/app/main.py`: validated API, SQLite records, one sequential background worker, process lifecycle, media operations and safe managed-file endpoints.
-- `backend/app/detection.py`: signal normalization and ranking, independent of HTTP/UI.
+- `backend/app/detection.py`: peak detection and clip-type scoring.
+- `backend/app/context.py`: local language model prompts and structured results.
 - `backend/app/transcribe.py`: isolated cancellable Whisper inference/model download subprocess.
-- `frontend/src/main.jsx`, `style.css`: desktop dark workspace with responsive layout.
+- `backend/app/editor.py`: saved edit models and portrait framing and subtitle filters.
+- `frontend/src/main.jsx`, `SuggestedClip.jsx`, `ClipEditor.jsx`, and `PrepareTikTokPost.jsx`: generation workspace, result cards, editor, and TikTok dialog.
 - `backend/tests/test_workflow.py`: synthetic media and API integration tests.
 
 SQLite uses WAL and one JSON record per entity in videos/clips/jobs/exports tables. Jobs are stored before queueing. Interrupted queued/running jobs are marked failed on restart with a retry message. Start only **one backend process**; do not use uvicorn `--workers` or development reload for ongoing jobs. The in-memory queue dispatches work; SQLite stores durable job state but interrupted jobs require explicit resubmission.
@@ -54,18 +82,19 @@ Default data layout:
 backend/data/
   clipper.sqlite3
   sources/   # immutable uploaded originals, generated internal names
-  cache/     # browser previews and reusable raw signal summaries
+  cache/     # source and clip previews, posters, signal summaries, transcripts
+  models/    # optional local drafting model
   temp/      # temporary audio/frame/subtitle files, removed after each job
   exports/   # verified MP4 results
 ```
 
-Set `CLIPPER_DATA` in the launching shell to relocate it. `.env.example` documents variables; it is not automatically loaded. Back up the data directory while the server is stopped. No local-path input is exposed in this version, so the application never deletes an externally referenced original. All media URLs resolve IDs in the database, not user-supplied file paths. Host and Origin checks limit access to the local browser; keep the server bound to loopback. This is a personal app, not a hardened multiuser upload service.
+Set `CLIPPER_DATA` in the launching shell to relocate the workspace. `.env.example` documents variables; it is not automatically loaded. Back up the data directory while the server is stopped. **Open local video** requires the original to be outside the data directory, so clearing that directory leaves it intact. If the original is moved, removed, or changed, restore it or use **Open local video** again with its current path. All media URLs resolve saved IDs. Host and Origin checks limit access to the local browser. Keep the server bound to loopback.
 
-FFmpeg writes low-rate audio/frame samples to temporary disk; Python reads bounded blocks. Only per-second summaries live in memory. Raw audio/chat caches key video ID, signal type, extractor version and exact chat rectangle; ranking is recalculated from current settings. There is no stale ranking cache. Preview generation and cache files consume additional disk space. Files interrupted by a hard crash may remain under temp; with the app stopped, deleting only `data/temp` contents is safe. There is no automatic deletion of source videos or old exports.
+FFmpeg writes low-rate audio/frame samples to temporary disk for both local and uploaded sources. Python reads bounded blocks and keeps per-second summaries in memory. The audio and chat caches use the video ID, signal type, extractor version, and chat rectangle. Ranking uses the current settings. Each local video keeps its most recent clip preview. Files interrupted by a hard crash may remain under temp. With the app stopped, you can delete the contents of `data/temp`. Source videos and old exports are retained.
 
-Activity detection computes one-second mono RMS audio and one-frame-per-second grayscale chat differences (160×90, blurred with OpenCV). Scores use a rolling 31-second median/MAD baseline and a global variability floor, capped, filtered to reject isolated one-second spikes, and smoothed over two seconds. Available weighted signals are renormalized; absent chat does not penalize audio. Non-overlapping windows are selected by descending score; event time is stored separately. Context may shift near source boundaries, or be capped to maximum length. Clips shorter than the minimum are possible only when the entire source is shorter.
+Activity detection computes one-second mono RMS audio and one-frame-per-second grayscale chat differences (160×90, blurred with OpenCV). Scores use a rolling 31-second median/MAD baseline and a global variability floor, capped, filtered to reject isolated one-second spikes, and smoothed over two seconds. Available weighted signals are renormalized; absent chat does not penalize audio. Activity scoring selects non-overlapping candidate windows. The selected clip type and available transcript and visual evidence determine the final order. The event time is stored separately. Context may shift near source boundaries, or be capped to maximum length. Clips shorter than the minimum are possible only when the entire source is shorter.
 
-Cancellation checks between stages and sample blocks, and terminates active FFmpeg or transcription subprocesses. Upload transfer itself is a normal streaming upload and cannot be cancelled via the job list before it finishes. The UI reports stages instead of fabricated percentages. CPU-only software encoding works without hardware acceleration.
+Cancellation checks between stages and sample blocks, and terminates active FFmpeg or transcription subprocesses. The Cancel button applies to clip generation. A source upload finishes transferring before its background processing starts. The UI reports stages instead of fabricated percentages. CPU-only software encoding works without hardware acceleration.
 
 ## Development and verification
 
@@ -88,12 +117,12 @@ See `VERIFICATION.md` for what was actually checked and remaining blockers. From
 
 ## Limitations and troubleshooting
 
-- Start with short sections (minutes). 8–10 hour streams are unbenchmarked; full preview generation and full signal passes can be expensive. Temp samples are bounded in RAM but grow on disk with duration. Future expansion can chunk extraction, preview segments and resumable checkpoints without changing ranking/UI contracts.
-- Activity peaks are candidates only. Music, shouting, emotes and scene changes can trigger false positives. OCR, chat message counting, laughter understanding, and semantic video analysis are outside the current scope. Portrait exports use centered framing.
-- No actual Twitch sample was supplied, so entertaining-highlight quality has not been evaluated.
+- Start with short sections. Streams of 8–10 hours are unbenchmarked. Analysis reads the duration of the source and temporary samples grow with its length. Uploads also generate a full-length preview.
+- Music, shouting, and scene changes can trigger false positives. Chat detection measures changes in a selected on-screen area. Optional OCR samples frames for readable text. Review the suggested clips for context.
+- Highlight ranking was checked on controlled candidates. Ranking quality on full-length streams remains unbenchmarked.
 - Missing ffprobe/ffmpeg: install Homebrew FFmpeg and restart the terminal. Invalid file/codec: check the job error; try converting the file to H.264/AAC MP4 externally.
 - No audio: use visible-chat detection, manual clipping and manual captions; transcription is disabled for that source.
 - Whisper unavailable: activate the backend venv, install `requirements-transcription.txt`, check network access and retry. If necessary choose `tiny.en`. CPU transcription is slower than accelerated alternatives.
-- Subtitled export fails: verify the FFmpeg `subtitles` filter is installed. Retrying without burn-in should still work. Unicode glyph coverage depends on installed fonts; install fonts covering the language.
+- For subtitled exports, use `ffmpeg-full` with libass filters. Install fonts covering the language if subtitle glyphs are missing.
 - Job interrupted by restart: submit it again. Failed/cancelled jobs terminate loading states. Completed outputs are verified with ffprobe.
 - SQLite/permission/disk error: ensure the data directory is writable and disk has room for uploaded source, proxy, temporary samples and exports. This MVP has no disk quota or cleanup UI.
