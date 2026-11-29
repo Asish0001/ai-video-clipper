@@ -1,5 +1,19 @@
 # Verification report
 
+## Safari editor playback and ClipFrenzy positioning (2026-11-29)
+
+- Reproduced an intermittent blank initial editor frame in Safari 27.2 while the same video element returned visible pixels. The baseline playback sampled one or more clips from all three managed sources.
+- After the fix, opened **Edit clip** and clicked **Play** for each of the 11 saved clips in the audit snapshot. Safari presented changing, non-black video frames and decoded non-silent audio for all 11. The snapshot retained every clip and export, and the checks added no generation jobs.
+- Safari automatically built and played an excerpt when a copy of the full preview was unreadable. Backend tests covered replacing a rejected cached excerpt and rebuilding one whose file was missing.
+- Used mouse drags on two saved clip copies, reopened both, and compared the editor, card poster, and decoded 1080 × 1920 export frames. Each clip kept its own profile and hook positions. Both exports used the shared profile artwork and showed the active subtitle in the black space below the footage.
+- The production build and whitespace check passed. Backend tests reported 12 passed and 1 skipped.
+
+## Playback after the workspace move
+
+- Audited all three saved videos and recovered their managed source and preview paths from the current data folder. The migration preserves clip records, edits, and export history.
+- In Chrome, loaded all 11 saved cards from an isolated copy of the moved workspace and played one clip per source in both the gallery and editor. The editor rebuilt a deliberately missing preview. Generate clips never ran during the check.
+- A backend regression test removed a managed original, relinked its replacement to the same video ID, and checked that both saved clips were unchanged and playable.
+
 ## Reusing prepared TikTok exports
 
 - In Chrome, opening Prepare TikTok post created zero export jobs. Clicking Prepare MP4 created one export, and reopening showed the same download. The download used the clip title. The grouped copy action copied one newline before the hashtags.

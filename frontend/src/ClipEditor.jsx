@@ -3,9 +3,9 @@ import {formatPostText} from './postText.js';
 
 const defaults = {
   layout: 'full', facecam: null, main: null, subtitles: true,
-  subtitle_style: 'clean', note: '',
+  subtitle_style: 'clean', note: '', hook: '', quote: '', show_quote: false,
+  profile_position: {x: 72, y: 252}, hook_position: {x: 72, y: 410},
 };
-const fullFrame = {x: 0, y: 0, width: 1, height: 1};
 const regionNames = {facecam: 'Facecam', main: 'Main video'};
 const terminal = ['completed', 'failed', 'cancelled'];
 const emptyPost = {description: '', hashtags: ''};
@@ -13,6 +13,89 @@ const stamp = t => {
   const tenths = Math.round(Math.max(0, t) * 10);
   return Math.floor(tenths / 600) + ':' + ((tenths % 600) / 10).toFixed(1).padStart(4, '0');
 };
+
+// Artwork and drag bounds use the same reference pixels as the MP4 renderer.
+const brandWidth = 1080;
+const brandHeight = 1920;
+const headerHeight = 720;
+const blocks = {profile: {width: 400, height: 116}, hook: {width: 936, height: 280}};
+
+const profileFooterMaxY = 488;
+const quoteHookMaxY = 418;
+
+function brandBox(x, y, width, height) {
+  return {
+    left: x / brandWidth * 100 + '%', top: y / brandHeight * 100 + '%',
+    width: width / brandWidth * 100 + '%', height: height / brandHeight * 100 + '%',
+  };
+}
+
+function TweetFrame({profile, hook, hasQuote, clipId}) {
+  const padding = 28;
+  const left = Math.max(0, Math.min(profile.x, hook.x) - padding);
+  const top = Math.max(0, Math.min(profile.y, hook.y) - padding);
+  const right = Math.min(brandWidth, Math.max(profile.x + blocks.profile.width, hook.x + blocks.hook.width) + padding);
+  const textHeight = hasQuote ? 186 : 108;
+  const rowTop = Math.max(profile.y + blocks.profile.height, hook.y + textHeight) + 14;
+  const bottom = rowTop + 88 + 14;
+  const rightFollow = right - padding - 144;
+  const followX = profile.x + blocks.profile.width + padding > rightFollow ? left + padding : rightFollow;
+  const art = '/api/branding/clipfrenzy/header?';
+  return <>
+    <div className="clipfrenzy-tweet-frame" aria-hidden="true" style={brandBox(left, top, right - left, bottom - top)}/>
+    <img className="clipfrenzy-tweet-decoration" src={art + 'part=follow'} alt="" draggable={false}
+      style={brandBox(followX, profile.y + 30, 144, 56)}/>
+    <img className="clipfrenzy-tweet-decoration"
+      src={art + new URLSearchParams({part: 'engagement', clip_id: clipId})} alt="" draggable={false}
+      style={brandBox(left + padding, rowTop, right - left - padding * 2, 88)}/>
+  </>;
+}
+
+function BrandBlock({part, position, onMove, params, label, alt, maxY}) {
+  const drag = useRef(null);
+  const {width, height} = blocks[part];
+  useEffect(() => () => drag.current?.abort(), []);
+
+  function move(x, y) {
+    onMove({
+      x: Math.max(0, Math.min(brandWidth - width, Math.round(x))),
+      y: Math.max(0, Math.min(maxY ?? headerHeight - height, Math.round(y))),
+    });
+  }
+  return <button type="button" className="clipfrenzy-block" aria-label={label} title={label}
+    style={brandBox(position.x, position.y, width, height)}
+    onPointerDown={event => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      const target = event.currentTarget;
+      target.focus({preventScroll: true});
+      const {clientX, clientY, pointerId} = event;
+      const scale = brandWidth / target.parentElement.getBoundingClientRect().width;
+      drag.current?.abort();
+      const controller = drag.current = new AbortController();
+      const options = {signal: controller.signal};
+      target.setPointerCapture(pointerId);
+      window.addEventListener('pointermove', moveEvent => {
+        if (moveEvent.pointerId !== pointerId) return;
+        move(position.x + (moveEvent.clientX - clientX) * scale,
+          position.y + (moveEvent.clientY - clientY) * scale);
+      }, options);
+      const finish = endEvent => {
+        if (endEvent.pointerId === pointerId) controller.abort();
+      };
+      window.addEventListener('pointerup', finish, options);
+      window.addEventListener('pointercancel', finish, options);
+    }}
+    onKeyDown={event => {
+      const delta = {ArrowLeft: [-8, 0], ArrowRight: [8, 0], ArrowUp: [0, -8], ArrowDown: [0, 8]}[event.key];
+      if (!delta) return;
+      event.preventDefault();
+      move(position.x + delta[0], position.y + delta[1]);
+    }}>
+    <img src={'/api/branding/clipfrenzy/header?' + new URLSearchParams({...params, part})}
+      alt={alt} draggable={false}/>
+  </button>;
+}
 
 function drawFit(ctx, video, region, top, height) {
   if (!region) return;
@@ -141,10 +224,18 @@ function Timeline({start, end, position, range, updateTrim, seek}) {
 }
 
 export default function ClipEditor({
-  clip, video, jobs, sourceReady, mediaUrl, mediaSegment, needsPreview, previewJob,
-  onMediaError, checkVideoTrack, api, refresh, retryPreview,
+  clip, avatarId, video, jobs, sourceReady, mediaUrl, mediaSegment, needsPreview, previewJob, failedPreview,
+  onMediaError, checkVideoTrack, api, refresh,
 }) {
   const [settings, setSettings] = useState(() => ({...defaults, ...clip.editor}));
+  const savedTweet = clip.editor?.hook ?? '';
+  const previousSavedTweet = useRef(savedTweet);
+  useEffect(() => {
+    const prior = previousSavedTweet.current;
+    if (savedTweet === prior) return;
+    previousSavedTweet.current = savedTweet;
+    setSettings(current => current.hook === prior ? {...current, hook: savedTweet} : current);
+  }, [savedTweet]);
   const [postEdits, setPostEdits] = useState(null);
   const savedPost = clip.editor?.post;
   const manualPost = postEdits ?? savedPost;
@@ -154,6 +245,8 @@ export default function ClipEditor({
   const [automaticDraft, setAutomaticDraft] = useState(null);
   const [draftPending, setDraftPending] = useState(false);
   const [draftError, setDraftError] = useState('');
+  const [tweetPending, setTweetPending] = useState(false);
+  const [tweetError, setTweetError] = useState('');
   const [activeRegion, setActiveRegion] = useState('facecam');
   const [position, setPosition] = useState(clip.start);
   const [frameReady, setFrameReady] = useState(false);
@@ -165,6 +258,7 @@ export default function ClipEditor({
   const editor = useRef(null);
   const videoRef = useRef(null);
   const preview = useRef(null);
+  const autoPreview = useRef(null);
   const base = '/clips/' + clip.id;
   const offset = mediaSegment?.start ?? 0;
   const mediaEnd = mediaSegment?.end ?? video.duration;
@@ -193,7 +287,29 @@ export default function ClipEditor({
   const savedDraft = transcript === savedTranscript && savedNote === settings.note ? clip.suggested_post : null;
   const currentDraft = automaticDraft?.transcript === transcript ? automaticDraft.result : savedDraft;
   const post = manualPost ?? currentDraft?.post ?? emptyPost;
-  const splitReady = settings.layout === 'full' || Boolean(settings.facecam && settings.main);
+  const splitReady = settings.layout !== 'split' || Boolean(settings.facecam && settings.main);
+  const branded = settings.layout === 'clipfrenzy';
+  const tweet = settings.hook.trim();
+  const tweetQuote = settings.show_quote ? settings.quote.trim() : '';
+  const framedTweet = Boolean(tweet || tweetQuote);
+  const profilePosition = framedTweet
+    ? {...settings.profile_position, y: Math.min(settings.profile_position.y, profileFooterMaxY)}
+    : settings.profile_position;
+  const hookPosition = tweetQuote
+    ? {...settings.hook_position, y: Math.min(settings.hook_position.y, quoteHookMaxY)}
+    : settings.hook_position;
+  const quoteOptions = [settings.quote, ...visibleCaptions.map(({caption}) => caption.text)]
+    .filter(text => text && text.length <= 180);
+  useEffect(() => {
+    if (!sourceReady || !needsPreview || hasFullPreview || previewJob) return;
+    const key = JSON.stringify([video.id, video.media_revision, clip.id]);
+    if (autoPreview.current === key) return;
+    autoPreview.current = key;
+    let active = true;
+    api('/videos/' + video.id + '/clip-preview', {...trim, full_selection: true, failed_preview_id: failedPreview || null})
+      .then(refresh, error => {if (active) setError(error.message);});
+    return () => {active = false;};
+  }, [sourceReady, needsPreview, hasFullPreview, previewJob?.id, video.id, video.media_revision, trim.start, trim.end, failedPreview]);
 
   useEffect(() => {editor.current.scrollIntoView({block: 'start'});}, []);
 
@@ -227,6 +343,21 @@ export default function ClipEditor({
     };
   }, [autoInput, Boolean(manualPost), Boolean(savedDraft), Boolean(transcribing)]);
 
+  async function regenerateTweet() {
+    const edit = payload();
+    setTweetPending(true);
+    setTweetError('');
+    setNotice('');
+    try {
+      const {tweet} = await api(base + '/video-tweet', edit);
+      setSettings(current => current.hook === edit.editor.hook ? {...current, hook: tweet} : current);
+    } catch (e) {
+      setTweetError(e.message);
+    } finally {
+      setTweetPending(false);
+    }
+  }
+
   async function regeneratePost() {
     const prior = postEdits;
     setDraftPending(true);
@@ -251,20 +382,19 @@ export default function ClipEditor({
 
   useEffect(() => {
     const element = videoRef.current;
-    const ctx = preview.current.getContext('2d');
+    const ctx = preview.current?.getContext('2d');
     let frame;
     function draw() {
       cancelAnimationFrame(frame);
-      if (element && !element.paused && element.currentTime + offset >= visibleEnd) {
+      if (!element) return;
+      if (!element.paused && element.currentTime + offset >= visibleEnd) {
         element.pause();
-        element.currentTime = trim.start - offset;
+        element.currentTime = Math.max(0, trim.start - offset);
         return;
       }
-      ctx.fillStyle = '#000';
-      ctx.fillRect(0, 0, 540, 960);
-      if (!element || element.readyState < 2 || !element.videoWidth) return;
-      if (settings.layout === 'full') drawFit(ctx, element, fullFrame, 0, 960);
-      else {
+      if (ctx && splitReady && !element.seeking && element.readyState >= 2 && element.videoWidth) {
+        ctx.fillStyle = '#000';
+        ctx.fillRect(0, 0, 540, 960);
         drawFit(ctx, element, settings.facecam, 0, 480);
         drawFit(ctx, element, settings.main, 480, 480);
       }
@@ -273,14 +403,14 @@ export default function ClipEditor({
         frame = requestAnimationFrame(draw);
       }
     }
-    const events = ['loadeddata', 'seeked', 'play', 'pause'];
+    const events = ['loadeddata', 'canplay', 'seeked', 'playing', 'pause', 'resize'];
     events.forEach(event => element?.addEventListener(event, draw));
     draw();
     return () => {
       cancelAnimationFrame(frame);
       events.forEach(event => element?.removeEventListener(event, draw));
     };
-  }, [mediaUrl, offset, trim.start, visibleEnd, settings.layout, settings.facecam, settings.main]);
+  }, [mediaUrl, offset, trim.start, visibleEnd, settings.layout, settings.facecam, settings.main, splitReady]);
 
   async function run(callback, succeeded) {
     setBusy(true);
@@ -313,6 +443,11 @@ export default function ClipEditor({
     setTrim({...trim, [key]: next});
     videoRef.current?.pause();
     seek(key === 'start' ? next : Math.max(trim.start, next - .04));
+  }
+
+  function acceptFrame(event) {
+    const element = event.currentTarget;
+    if (!element.seeking && element.readyState >= 2 && element.videoWidth) setFrameReady(true);
   }
 
   function updatePosition(event) {
@@ -384,22 +519,38 @@ export default function ClipEditor({
     <div className="editor-grid">
       <div className="editor-media">
         <div className="portrait-stage">
-          {mediaUrl && <video ref={videoRef} key={mediaUrl} src={mediaUrl} preload="auto" playsInline
-            className="editor-video-source" aria-hidden="true" onError={onMediaError}
-            onLoadedMetadata={event => {
-              checkVideoTrack(event);
-              seek(trim.start);
-            }}
-            onLoadedData={() => setFrameReady(true)} onSeeked={updatePosition} onTimeUpdate={updatePosition}
-            onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
-            onEnded={() => {setPlaying(false); seek(trim.start);}}/>}
-          <div className="portrait-preview">
-            <canvas ref={preview} width="540" height="960" aria-label="Portrait preview"/>
+          <div className={'portrait-preview' + (branded ? ' clipfrenzy-preview' : '')}>
+            {mediaUrl && <video ref={videoRef} key={mediaUrl} src={mediaUrl} preload="auto" playsInline
+              className={'editor-video-source' + (settings.layout === 'split' ? ' split-source' : '')}
+              aria-hidden={settings.layout === 'split'} aria-label="Portrait video" onError={onMediaError}
+              onLoadedMetadata={event => {
+                checkVideoTrack(event);
+                if (Math.abs(event.currentTarget.currentTime + offset - trim.start) > .001) seek(trim.start);
+              }}
+              onLoadedData={acceptFrame} onCanPlay={acceptFrame}
+              onSeeked={event => {updatePosition(event); acceptFrame(event);}} onTimeUpdate={updatePosition}
+              onPlaying={() => setPlaying(true)} onPause={() => setPlaying(false)}
+              onEnded={() => {setPlaying(false); seek(trim.start);}}/>}
+            {settings.layout === 'split' && <canvas ref={preview} width="540" height="960" aria-label="Portrait preview"/>}
             {!canPlay && <div className="portrait-placeholder">
               {!sourceReady ? 'Source unavailable' : previewJob ? 'Preparing preview…' :
-                needsPreview ? 'Generate a preview for this selection' : 'Loading preview…'}
+                needsPreview ? 'Preview unavailable' : 'Loading preview…'}
             </div>}
-            {canPlay && subtitle && <div className={'portrait-subtitle ' + settings.subtitle_style}>{subtitle}</div>}
+            {branded && <>
+              {framedTweet && <TweetFrame profile={profilePosition} hook={hookPosition}
+                hasQuote={Boolean(tweetQuote)} clipId={clip.id}/>}
+              <BrandBlock part="profile" position={profilePosition} maxY={framedTweet ? profileFooterMaxY : undefined}
+                onMove={value => updateSetting('profile_position', value)}
+                params={{v: avatarId || ''}} label="Move ClipFrenzy profile" alt="ClipFrenzy, @clipfrenzy420"/>
+              {(tweet || tweetQuote) && <BrandBlock part="hook"
+                position={hookPosition} maxY={tweetQuote ? quoteHookMaxY : undefined}
+                onMove={value => updateSetting('hook_position', value)}
+                params={{hook: tweet, quote: tweetQuote}}
+                label="Move on-video tweet"
+                alt={[tweet, tweetQuote].filter(Boolean).join(', ')}/>}
+            </>}
+            {canPlay && subtitle && <div className={'portrait-subtitle ' + settings.subtitle_style}
+              style={branded ? {top: video.clipfrenzy_subtitle_center * 100 / brandHeight + '%'} : undefined}>{subtitle}</div>}
           </div>
           <div className="portrait-actions">
             <button className="primary" disabled={!sourceReady || busy || !splitReady}
@@ -411,11 +562,9 @@ export default function ClipEditor({
             <span>9:16 · 1080 × 1920</span>
             <button disabled={!canPlay} onClick={togglePlay}>{playing ? 'Pause' : 'Play'}</button>
             {needsPreview && !hasFullPreview && sourceReady && <button disabled={busy || Boolean(previewJob)}
-              onClick={() => run(async () => {
-                await api('/videos/' + video.id + '/clip-preview', {...trim, full_selection: true});
-                retryPreview();
-              })}>
-              {previewJob ? 'Preparing preview…' : 'Generate clip preview'}
+              onClick={() => run(() => api('/videos/' + video.id + '/clip-preview',
+                {...trim, full_selection: true, failed_preview_id: failedPreview || null}))}>
+              {previewJob ? 'Preparing preview…' : 'Rebuild preview'}
             </button>}
           </div>
         </div>
@@ -433,6 +582,7 @@ export default function ClipEditor({
           <summary>{clip.editor?.layout === 'split' ? 'Saved split layout' : 'Framing'}</summary>
           <div className="framing-picker">
             <div className="editor-buttons" aria-label="Framing layout">
+              <button aria-pressed={branded} onClick={() => updateSetting('layout', 'clipfrenzy')}>ClipFrenzy</button>
               <button aria-pressed={settings.layout === 'full'} onClick={() => updateSetting('layout', 'full')}>Full Frame</button>
               <button aria-pressed={settings.layout === 'split'} onClick={() => updateSetting('layout', 'split')}>Facecam + Main Video</button>
             </div>
@@ -445,6 +595,31 @@ export default function ClipEditor({
                 }}/> : <p className="hint">Load the preview to select both regions.</p>)}
           </div>
         </details>
+        {branded && <div className="editor-section clipfrenzy-fields">
+          <h3>ClipFrenzy</h3>
+          <p className="hint">Drag the profile and tweet in the preview. Save edits to keep your changes.</p>
+          <label>On-video tweet and title
+            <textarea rows={2} maxLength={140} value={settings.hook}
+              onChange={event => updateSetting('hook', event.target.value)}/>
+          </label>
+          <div className="editor-buttons">
+            <button aria-label="Regenerate on-video tweet" disabled={tweetPending || busy}
+              onClick={regenerateTweet}>Regenerate</button>
+            {tweetPending && <span className="hint" role="status">Writing the tweet locally…</span>}
+          </div>
+          {tweetError && <p className="error-text" role="alert">{tweetError}</p>}
+          <label>Exact transcript quote
+            <select value={settings.quote} onChange={event => {
+              const quote = event.target.value;
+              setSettings(current => ({...current, quote, show_quote: Boolean(quote)}));
+            }}>
+              <option value="">Choose a line</option>
+              {[...new Set(quoteOptions)].map(text => <option key={text} value={text}>{text}</option>)}
+            </select>
+          </label>
+          <label className="check"><input type="checkbox" checked={settings.show_quote} disabled={!settings.quote}
+            onChange={event => updateSetting('show_quote', event.target.checked)}/> Show transcript quote</label>
+        </div>}
         <div className="editor-section">
           <div className="panelhead">
             <h3>Subtitles</h3>

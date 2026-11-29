@@ -94,16 +94,21 @@ function ChatRegion({video, region, setRegion, ready}) {
   </div>;
 }
 
-function generationMessage(job, readyCount) {
+function generationStep(job) {
+  const {current, total} = job?.step ?? {};
+  return Number.isInteger(current) && Number.isInteger(total) && current >= 1 && current <= total
+    ? {current, total} : null;
+}
+
+function generationMessage(job, readyCount, step) {
   if (job.cancel_requested && !terminal.includes(job.state)) return 'Cancelling…';
   if (job.state === 'completed') return readyCount + (readyCount === 1 ? ' clip ready' : ' clips ready');
   if (job.state === 'failed') return 'Couldn’t generate clips.';
   if (job.state === 'cancelled') return 'Generation cancelled.';
   if (job.state === 'queued') return 'Waiting to start…';
-  if (job.state === 'preparing previews') return 'Preparing previews…';
-  if (job.state === 'writing TikTok post drafts') {
-    const {current, total} = job.step ?? {};
-    return total ? `Writing TikTok drafts (${current} of ${total})` : 'Writing TikTok drafts…';
+  if (job.state === 'preparing previews' || job.state === 'writing TikTok post drafts') {
+    const phase = job.state === 'preparing previews' ? 'Preparing previews' : 'Writing TikTok drafts';
+    return step ? `${phase} · ${step.current} of ${step.total}` : phase + '…';
   }
   return 'Finding highlights…';
 }
@@ -114,46 +119,66 @@ function App() {
   const [cid, setCid] = useState('');
   const [settings, setSettings] = useState(initial);
   const [sourceForm, setSourceForm] = useState(false);
+  const [relinking, setRelinking] = useState(false);
+  const [replacement, setReplacement] = useState('');
   const [path, setPath] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const [submitting, setSubmitting] = useState(false);
+  const [submitting, setSubmitting] = useState('');
+  const [submittedJob, setSubmittedJob] = useState(null);
   const [generationError, setGenerationError] = useState(null);
   const [unsupported, setUnsupported] = useState('');
   const [failedPreview, setFailedPreview] = useState('');
   const upload = useRef(null);
+  const localPath = useRef(null);
+  const profileUpload = useRef(null);
   const activePreview = useRef(null);
+  const workspaceRequests = useRef({started: 0, applied: 0});
   const video = data.videos.find(v => v.id === vid);
   const clips = data.clips.filter(c => c.video_id === vid);
   const clip = clips.find(c => c.id === cid);
   const jobs = data.jobs.filter(j => j.video_id === vid || j.clip?.video_id === vid);
   const exports = data.exports.filter(e => e.video_id === vid);
   const sourceReady = Boolean(video?.ready && !video.source_error);
-  const needsPreview = video?.local && unsupported === vid;
+  const needsPreview = unsupported === vid || Boolean(video && !video.local && video.full_preview === false);
   const previewJob = jobs.find(job => job.kind === 'preview' && !terminal.includes(job.state));
-  const analysis = jobs.find(job => job.kind === 'analyze');
+  const lastAnalysis = jobs.find(job => job.kind === 'analyze');
+  const awaitingSnapshot = submittedJob?.video_id === vid && submittedJob.created > (lastAnalysis?.created ?? 0);
+  const analysis = awaitingSnapshot ? submittedJob : lastAnalysis;
   const generating = Boolean(analysis && !terminal.includes(analysis.state));
+  const starting = submitting === vid && Boolean(vid);
+  const showProgress = starting || generating;
+  const step = showProgress && !starting && !analysis?.cancel_requested ? generationStep(analysis) : null;
   const requestFailed = generationError?.videoId === vid;
   const readyCount = analysis?.result_count ?? clips.filter(item => item.job_id === analysis?.id).length;
   const inspect = jobs.find(job => job.kind === 'inspect');
   const cached = video?.clip_preview;
-  const clipPreview = needsPreview && cached?.id !== failedPreview ? cached : null;
+  const clipPreview = needsPreview && cached && cached.id !== failedPreview ? cached : null;
   const videoPath = '/videos/' + vid;
-  const playbackUrl = clipPreview ? videoPath + '/clip-preview/' + clipPreview.id : videoPath + '/media';
+  const playbackUrl = clipPreview ? videoPath + '/clip-preview/' + clipPreview.id : videoPath + '/media?v=' + (video?.media_revision || '');
   const mediaUrl = sourceReady && (!needsPreview || clipPreview) ? '/api' + playbackUrl : '';
 
   async function refresh() {
-    try {setData(await api('/workspace', undefined, 'GET'));}
-    catch (e) {setError(e.message);}
+    const requests = workspaceRequests.current;
+    const request = ++requests.started;
+    try {
+      const snapshot = await api('/workspace', undefined, 'GET');
+      if (request > requests.applied) {
+        requests.applied = request;
+        setData(snapshot);
+      }
+    } catch (e) {if (request > requests.applied) setError(e.message);}
   }
   useEffect(() => {
     refresh();
-    const timer = setInterval(refresh, 1500);
+    const timer = setInterval(refresh, generating ? 500 : 1500);
     return () => clearInterval(timer);
-  }, []);
+  }, [generating]);
   function selectSource(id) {
     setVid(id);
     setCid('');
+    setRelinking(false);
+    setReplacement('');
     setUnsupported('');
     setFailedPreview('');
     setSettings({...initial, ...data.videos.find(item => item.id === id)?.settings});
@@ -167,27 +192,23 @@ function App() {
     finally {setBusy(false);}
   }
   async function generate(settingsToUse) {
-    setSubmitting(true);
+    setSubmitting(vid);
     setGenerationError(null);
     try {
-      await api(videoPath + '/analyze', settingsToUse);
-      await refresh();
+      setSubmittedJob(await api(videoPath + '/analyze', settingsToUse));
     } catch {
       setGenerationError({videoId: vid});
     } finally {
-      setSubmitting(false);
+      setSubmitting('');
     }
   }
 
   function mediaError() {
     if (clipPreview) {
       setFailedPreview(clipPreview.id);
-      setError('The clip preview could not be played. Try generating it again.');
-    } else if (video?.local) {
+    } else {
       setUnsupported(vid);
       refresh();
-    } else {
-      setError('The clip preview could not be played.');
     }
   }
   const set = (key, value) => setSettings(current => ({...current, [key]: value}));
@@ -201,11 +222,22 @@ function App() {
       <a className="logo" href="/" aria-label="AI Video Clipper"><span className="logo-mark" aria-hidden="true">◈</span>
         <span>clipper<span className="dot">.</span></span>
       </a>
-      <div className="workspace-status"><span className="status-dot" aria-hidden="true"/>Local workspace</div>
+      <div className="workspace-profile">
+        <div className="workspace-status"><span className="status-dot" aria-hidden="true"/>Local workspace</div>
+        <button type="button" disabled={busy} onClick={() => profileUpload.current.click()}>
+          {data.avatar_id ? 'Change ClipFrenzy picture' : 'Upload ClipFrenzy picture'}
+        </button>
+        <input ref={profileUpload} type="file" accept="image/jpeg,image/png,image/webp" hidden onChange={event => {
+          const file = event.target.files[0];
+          event.target.value = '';
+          if (!file) return;
+          const form = new FormData();
+          form.append('file', file);
+          action(() => api('/branding/clipfrenzy/avatar', form, 'PUT'));
+        }}/>
+      </div>
     </header>
-    {(error || video?.source_error) && <div role="alert" className="alert">{error || video.source_error}
-      {error && <button onClick={() => setError('')}>Dismiss</button>}
-    </div>}
+    {error && <div role="alert" className="alert">{error}<button onClick={() => setError('')}>Dismiss</button></div>}
     <section className="panel generation-panel" aria-label="Generate clips">
       <div className="generation-source">
         <h1>Upload or open a video</h1>
@@ -237,12 +269,46 @@ function App() {
             setPath('');
           });
         }}>
-          <label>Full path to the video file
-            <input autoFocus required value={path} onChange={event => setPath(event.target.value)} aria-describedby="local-path-help"/>
+          <label>Video path
+            <input ref={localPath} autoFocus required value={path} onChange={event => setPath(event.target.value)}
+              aria-describedby="local-path-help"/>
           </label>
-          <button disabled={busy || !path.trim()}>Open video</button>
-          <small id="local-path-help">In Finder, select a file and press Option–Command–C to copy its path.</small>
+          <div className="local-open-actions">
+            <button type="button" disabled={busy} onClick={async () => {
+              try {
+                const copied = await navigator.clipboard.readText();
+                if (copied.trim()) setPath(copied);
+              } catch {
+                // The focused field also accepts a regular paste.
+              }
+              localPath.current?.focus();
+            }}>Paste path</button>
+            <button disabled={busy || !path.trim()}>Open video</button>
+          </div>
+          <small id="local-path-help">Select the video in Finder, press Option–Command–C, then paste the path here.</small>
         </form>}
+        {video?.source_error && <div className="source-recovery">
+          <p className="error-text" role="alert">{video.source_error}</p>
+          <button type="button" aria-expanded={relinking} aria-controls="relink-source-form"
+            disabled={busy} onClick={() => setRelinking(open => !open)}>Relink source</button>
+          {relinking && <form id="relink-source-form" className="local-open" onSubmit={event => {
+            event.preventDefault();
+            activePreview.current?.pause();
+            action(async () => {
+              await api(videoPath + '/source', {path: replacement}, 'PUT');
+              setUnsupported('');
+              setFailedPreview('');
+              setRelinking(false);
+              setReplacement('');
+            });
+          }}>
+            <label>Full path to the original video
+              <input autoFocus required value={replacement} onChange={event => setReplacement(event.target.value)}/>
+            </label>
+            <button disabled={busy || !replacement.trim()}>Use this source</button>
+            <small>This replaces the source for all saved clips from this video.</small>
+          </form>}
+        </div>}
         {video?.ready && <p className="hint">{time(video.duration)} · {video.width} × {video.height}{video.audio ? '' : ' · No audio'}</p>}
         {inspect?.state === 'failed' && <p className="error-text" role="alert">Couldn’t prepare this source. Try opening it again.</p>}
         {inspect && !terminal.includes(inspect.state) && <p className="hint" role="status">Preparing source…</p>}
@@ -260,18 +326,27 @@ function App() {
       </fieldset>
       <button className="primary generate-button" disabled={!sourceReady || busy || generating || submitting}
         onClick={() => generate(settings)}>Generate clips</button>
-      {(analysis || submitting || requestFailed) && <div className="generation-status">
-        <p role={requestFailed || analysis?.state === 'failed' ? 'alert' : 'status'}>
-          {submitting ? 'Starting generation…' : requestFailed ? 'Couldn’t start generation. Check your settings.' :
-            generationMessage(analysis, readyCount)}
-        </p>
-        {generating && <button disabled={busy || analysis.cancel_requested}
-          onClick={() => action(() => api('/jobs/' + analysis.id + '/cancel'))}>Cancel</button>}
-        {!generating && !submitting && (requestFailed || analysis?.state === 'failed') &&
-          <button disabled={!sourceReady || busy}
-            onClick={() => generate(requestFailed ? settings : analysis.settings ?? settings)}>Retry</button>}
+      {(analysis || starting || requestFailed) && <div className="generation-feedback">
+        {showProgress && <div className={'generation-progress' + (step ? '' : ' indeterminate')}
+          role="progressbar" aria-label="Clip generation" aria-describedby="generation-status-text"
+          aria-valuemin={step ? 0 : undefined} aria-valuemax={step?.total}
+          aria-valuenow={step ? step.current - 1 : undefined}
+          aria-valuetext={step ? `${step.current - 1} of ${step.total} completed in this step` : undefined}>
+          <span style={step ? {width: (step.current - 1) * 100 / step.total + '%'} : undefined}/>
+        </div>}
+        <div className="generation-status">
+          <p id="generation-status-text" role={!showProgress && (requestFailed || analysis?.state === 'failed') ? 'alert' : 'status'}>
+            {starting ? 'Starting generation…' : requestFailed ? 'Couldn’t start generation. Check your settings.' :
+              generationMessage(analysis, readyCount, step)}
+          </p>
+          {showProgress && <button disabled={starting || busy || analysis?.cancel_requested}
+            onClick={() => action(() => api('/jobs/' + analysis.id + '/cancel'))}>Cancel</button>}
+          {!showProgress && (requestFailed || analysis?.state === 'failed') &&
+            <button disabled={!sourceReady || busy || Boolean(submitting)}
+              onClick={() => generate(requestFailed ? settings : analysis.settings ?? settings)}>Retry</button>}
+        </div>
       </div>}
-      {analysis?.state === 'completed' && analysis.warning && <p className="hint">{analysis.warning}</p>}
+      {!showProgress && analysis?.state === 'completed' && analysis.warning && <p className="hint">{analysis.warning}</p>}
       <details className="advanced-settings">
         <summary>Advanced</summary>
         <div className="settings">
@@ -306,7 +381,7 @@ function App() {
       </div>
       {!clips.length ? <p className="muted">{analysis?.state === 'completed' ? 'No sustained peaks produced clips.' : 'Generated clips appear here.'}</p> :
         <div className="result-list">{clips.map((item, index) =>
-          <SuggestedClip key={item.id} clip={item} index={index} label={types[item.clip_type]?.[0]}
+          <SuggestedClip key={item.id} clip={item} sourceRevision={video?.media_revision} avatarId={data.avatar_id} index={index} label={types[item.clip_type]?.[0]}
             formatTime={time} selected={cid === item.id} sourceReady={sourceReady} busy={busy} api={api} refresh={refresh}
             onPrepare={() => activePreview.current?.pause()}
             onPlay={element => {
@@ -323,11 +398,11 @@ function App() {
               setCid(selected => selected === item.id ? '' : selected);
             })}/>)}</div>}
     </section>}
-    {clip && <ClipEditor key={clip.id} clip={clip} video={video} jobs={jobs} sourceReady={sourceReady}
-      mediaUrl={mediaUrl} mediaSegment={clipPreview} needsPreview={needsPreview} previewJob={previewJob}
+    {clip && <ClipEditor key={clip.id} clip={clip} avatarId={data.avatar_id} video={video} jobs={jobs} sourceReady={sourceReady}
+      mediaUrl={mediaUrl} mediaSegment={clipPreview} needsPreview={needsPreview} previewJob={previewJob} failedPreview={failedPreview}
       onMediaError={mediaError} checkVideoTrack={event => {
-        if (video.local && !event.currentTarget.videoWidth) mediaError();
-      }} api={api} refresh={refresh} retryPreview={() => setFailedPreview('')}/>}
+        if (!event.currentTarget.videoWidth) mediaError();
+      }} api={api} refresh={refresh}/>}
     {exports.length > 0 && <section className="panel">
       <div className="panelhead"><h2>Export history</h2></div>
       {exports.map(item => <div className="job" key={item.id}>

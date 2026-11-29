@@ -47,7 +47,7 @@ def test_workflow(tmp_path):
         assert v['audio'] and abs(v['duration']-12)<.2 and v['width']==320
         media=client.get(f'/api/videos/{vid}/media',headers={'Range':'bytes=0-1023'})
         assert media.status_code==206 and len(media.content)==1024
-        preview = media_info(get('videos', vid)['preview'])
+        preview = media_info(main.managed_preview(get('videos', vid)))
         assert {(s['codec_type'], s['codec_name']) for s in preview['streams']} == {
             ('video', 'h264'), ('audio', 'aac')
         }
@@ -75,7 +75,10 @@ def test_workflow(tmp_path):
         for i,c in enumerate(found):
             assert all(min(c['end'],d['end'])<=max(c['start'],d['start']) for d in found[i+1:])
         trimmed=client.patch(f'/api/clips/{cid}',json={'start':4,'end':9}).json()
-        assert trimmed['captions']==[]
+        assert trimmed['captions'] == [
+            {'start': 0, 'end': 1, 'text': 'Hello world'},
+            {'start': 2, 'end': 4.5, 'text': 'Peak reaction'},
+        ]
         j=client.post(f'/api/videos/{vid}/analyze',json={}).json()
         cancellation=client.post(f'/api/jobs/{j["id"]}/cancel').json()
         result=wait(client,j['id'])
@@ -92,7 +95,7 @@ def test_silent_and_restart(tmp_path):
         with path.open('rb') as f: j=client.post('/api/videos',files={'file':('silent.mp4',f)}).json()
         assert wait(client,j['id'])['state']=='completed'
         vid=j['video_id']
-        preview = media_info(get('videos', vid)['preview'])
+        preview = media_info(main.managed_preview(get('videos', vid)))
         assert [(s['codec_type'], s['codec_name']) for s in preview['streams']] == [('video', 'h264')]
         c=client.post(f'/api/videos/{vid}/clips',json={'start':1,'end':3}).json()
         j=client.post(f'/api/clips/{c["id"]}/export',json={}).json()
@@ -189,7 +192,7 @@ def test_open_local_video(tmp_path, monkeypatch):
         moved = original.with_name('Moved stream.mkv')
         original.rename(moved)
         error = client.get('/api/workspace').json()['videos'][0]['source_error']
-        assert 'missing or inaccessible' in error and 'Open local video' in error
+        assert 'missing or inaccessible' in error and 'Relink source' in error
         assert client.get(f'{url}/media').status_code == 410
         assert client.get(preview_url).status_code == 410
         assert client.post(f'{url}/analyze', json=settings).status_code == 410
@@ -217,6 +220,7 @@ def test_delete_clip(tmp_path):
     init_db()
     client=TestClient(app)
     video=put('videos',dict(id='delete-video',ready=True,duration=12))
+    main.managed_original(video).touch()
     clip=client.post(f'/api/videos/{video["id"]}/clips',json={'start':1,'end':4}).json()
     other=client.post(f'/api/videos/{video["id"]}/clips',json={'start':5,'end':8}).json()
     cid=clip['id']
@@ -288,7 +292,7 @@ def test_portrait_editor_keeps_source_caption_times(tmp_path):
 
     with TestClient(app) as client:
         reopened = client.get('/api/workspace').json()['clips'][0]
-        assert reopened['editor'] == edit['editor']
+        assert reopened['editor'] == main.EditorSettings.model_validate(edit['editor']).model_dump()
         assert reopened['source_captions'] == [{'start': 2, 'end': 4, 'text': 'Corrected caption'}]
         assert reopened['captions'] == [{'start': 0, 'end': 1.5, 'text': 'Corrected caption'}]
         assert '00:00:00,000 --> 00:00:01,500' in client.get(url + '/subtitles').text
@@ -420,6 +424,13 @@ def test_generation_changes_order_with_clip_type(tmp_path, monkeypatch):
 
     monkeypatch.setattr(main, 'suggested_post', draft)
 
+    def write_tweet(transcript, visual, *, recent, jid):
+        if recent:
+            assert len(recent) == 1
+        return 'The setup deserves its own laugh track.' if 'prank' in transcript else 'Respawn just filed a comeback request.'
+
+    monkeypatch.setattr(main, 'generate_video_tweet', write_tweet)
+
     def tracks(video, candidates, jid):
         return {index: [{'start': 0, 'end': 1, 'text': 'That prank was hilarious!' if clip['event'] < 5
                          else 'The squad can still respawn for a clutch round.'}]
@@ -431,6 +442,14 @@ def test_generation_changes_order_with_clip_type(tmp_path, monkeypatch):
     monkeypatch.setattr(main, 'transcribe_candidates', tracks)
     monkeypatch.setattr(main, 'read_visual_context', visual)
     with TestClient(app) as client:
+        from io import BytesIO
+        from PIL import Image
+        avatar = BytesIO()
+        Image.new('RGB', (100, 100), '#ed2030').save(avatar, format='PNG')
+        branding = client.put('/api/branding/clipfrenzy/avatar', files={'file': ('avatar.png', avatar.getvalue())})
+        assert branding.status_code == 200
+        avatar_id = branding.json()['avatar_id']
+        assert client.get('/api/workspace').json()['avatar_id'] == avatar_id
         with path.open('rb') as source:
             upload = client.post('/api/videos', files={'file': ('rank.mp4', source)}).json()
         assert wait(client, upload['id'])['state'] == 'completed'
@@ -451,14 +470,96 @@ def test_generation_changes_order_with_clip_type(tmp_path, monkeypatch):
             assert len(clips) == 2 and all(c['clip_type'] == clip_type and c['transcribed'] for c in clips)
             assert expected in clips[0]['captions'][0]['text']
             assert expected in clips[0]['suggested_post']['post']['description']
-            assert clips[0]['title'] == 'Sample moment'
+            assert clips[0]['title'] == clips[0]['editor']['hook']
             assert clips[0]['overview'] == 'The clip captures a distinct event.'
             assert steps[-2:] == [{'current': 1, 'total': 2}, {'current': 2, 'total': 2}]
+            assert all(clip['editor']['layout'] == 'clipfrenzy' for clip in clips)
+            assert clips[0]['editor']['hook'] != clips[1]['editor']['hook']
+            if clip_type == 'funny':
+                frames = []
+                for index, clip in enumerate(clips):
+                    media_url = f'/api/clips/{clip["id"]}'
+                    editor = clip['editor'].copy()
+                    assert editor['quote'] in [cue['text'] for cue in clip['captions']]
+                    editor['show_quote'] = True
+                    if index == 1:
+                        editor['profile_position'] = {'x': 530, 'y': 140}
+                        editor['hook_position'] = {'x': 132, 'y': 350}
+                        editor['hook'] = ('The teammates turn the final second into an overtime win '
+                                          'after their last player survives a clutch round with the squad.')
+                    saved = client.put(media_url + '/editor', json={'start': clip['start'], 'end': clip['end'], 'editor': editor})
+                    assert saved.status_code == 200 and saved.json()['editor'] == editor
+                    reopened = next(item for item in client.get('/api/workspace').json()['clips']
+                                    if item['id'] == clip['id'])
+                    assert reopened['editor'] == editor
+                    assert reopened['title'] == editor['hook']
+                    poster = client.get(media_url + '/card-media/poster.jpg')
+                    assert poster.status_code == 200 and Image.open(BytesIO(poster.content)).size == (360, 640)
+                    job = client.post(media_url + '/export?tiktok=true', json={}).json()
+                    assert job['options']['editor']['brand']['avatar_id'] == avatar_id
+                    assert job['options']['editor']['brand']['quote'] == editor['quote']
+                    counts = job['options']['editor']['brand']['engagement']
+                    assert counts == main.decorative_counts(clip['id'])
+                    for key, limit in (('comments', (1, 10)), ('retweets', (1, 10)),
+                                       ('likes', (10, 100)), ('bookmarks', (1, 15))):
+                        assert limit[0] <= counts[key] <= limit[1]
+                    stats = client.get('/api/branding/clipfrenzy/header', params={'part': 'engagement', 'clip_id': clip['id']})
+                    assert stats.status_code == 200 and Image.open(BytesIO(stats.content)).size == (936, 88)
+                    metadata = job['options']['editor']['brand']['post_metadata']
+                    assert metadata == main.decorative_metadata(clip['id'])
+                    assert 1000 <= metadata['views'] <= 5000
+                    assert wait(client, job['id'])['state'] == 'completed'
+                    output = get('exports', job['id'])['path']
+                    stream = media_info(output)['streams'][0]
+                    assert (stream['width'], stream['height']) == (1080, 1920)
+                    raw = subprocess.check_output(['ffmpeg', '-v', 'error', '-i', output, '-frames:v', '1',
+                                                   '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1'])
+                    frame = np.frombuffer(raw, dtype=np.uint8).reshape(1920, 1080, 3)
+                    frames.append(frame)
+                    profile = editor['profile_position']
+                    hook = editor['hook_position']
+                    for x, y, height, width in (
+                        (profile['x'] + 139, profile['y'], 116, 261),
+                        (hook['x'], hook['y'], 108, 936),
+                        (hook['x'], hook['y'] + 122, 64, 936),
+                    ):
+                        assert np.all(frame[y:y + height, x:x + width] > 160, axis=2).sum() > 180
+                    frame_top = min(profile['y'], hook['y']) - 28
+                    frame_left = min(profile['x'], hook['x']) - 28
+                    np.testing.assert_allclose(frame[frame_top + 1, frame_left + 45], (65, 65, 65), atol=8)
+                    np.testing.assert_allclose(frame[frame_top + 10, frame_left + 45], (24, 24, 24), atol=8)
+                    frame_right = min(1080, hook['x'] + 936 + 28)
+                    follow_x = frame_right - 28 - 144
+                    if profile['x'] + 400 + 28 > follow_x:
+                        follow_x = frame_left + 28
+                    np.testing.assert_allclose(frame[profile['y'] + 50, follow_x + 25], (187, 164, 240), atol=12)
+                    footer_y = max(profile['y'] + 116, hook['y'] + 186) + 14
+                    row = frame[footer_y:footer_y + 38, frame_left + 28:frame_left + 660].astype(float)
+                    assert np.sum(np.all(abs(row - (187, 170, 204)) < 22, axis=2)) > 100
+                    footer = frame[footer_y + 50:footer_y + 87]
+                    for x in range(frame_left + 28, frame_left + 28 + 4 * 234, 234):
+                        samples = footer[:, x:x + 78].astype(float)
+                        assert np.sum(np.all(abs(samples - (201, 184, 225)) < 22, axis=2)) > 25
+                    # The 16:9 footage ends at y=1326 after even-pixel scaling.
+                    # The subtitle should be centered in the black area below it.
+                    center = (1326 + 1920) // 2
+                    assert job['options']['editor']['subtitle_center'] == center
+                    assert client.get('/api/workspace').json()['videos'][0]['clipfrenzy_subtitle_center'] == center
+                    rows, columns = np.where(np.all(frame[1326:1920] > 160, axis=2))
+                    assert len(rows) > 180
+                    assert abs(1326 + (rows.min() + rows.max()) / 2 - center) < 12
+                    assert abs((columns.min() + columns.max()) / 2 - 540) < 12
+                assert np.abs(frames[0][260:360, 80:180].astype(float) -
+                              frames[1][148:248, 538:638]).mean() < 2
+                assert np.all(frames[1][260:360, 80:99] < 32)
+                assert not np.array_equal(frames[0][410:570], frames[1][410:570])
             clip_url = f'/api/clips/{clips[0]["id"]}'
+            before_details = get('clips', clips[0]['id'])
             edited = client.put(clip_url + '/details', json={
                 'title': 'My specific title', 'overview': 'My revised overview.',
             }).json()
-            assert edited['title'] == 'My specific title'
+            assert edited['title'] == edited['editor']['hook'] == 'My specific title'
+            assert edited['revision'] == before_details['revision'] + 1
             assert client.post(clip_url + '/suggested-post').json() == clips[0]['suggested_post']
             reopened = next(c for c in client.get('/api/workspace').json()['clips'] if c['id'] == edited['id'])
             assert reopened['title'] == edited['title'] and reopened['overview'] == 'My revised overview.'
@@ -540,3 +641,195 @@ def test_generated_post_uses_details_and_distinguishes_failure(monkeypatch):
                                 details={'title': 'The skateboard snapped on landing',
                                          'overview': 'The clip includes the line “The skateboard snapped”.'})
     assert known['status'] == 'ready' and '#Skateboarding' in known['post']['hashtags']
+
+
+def test_relocated_media_and_relink_preserve_clips(tmp_path, monkeypatch):
+    root = tmp_path / 'Desktop workspace'
+    for folder in ('sources', 'cache', 'temp', 'exports'):
+        (root / folder).mkdir(parents=True)
+    monkeypatch.setattr(main, 'ROOT', root)
+    monkeypatch.setattr(main, 'DB', root / 'clipper.sqlite3')
+    original = tmp_path / 'original.mp4'
+    fixture(original, audio=False)
+
+    with TestClient(app) as client:
+        job = client.post('/api/videos', files={'file': ('original.mp4', original.read_bytes())}).json()
+        assert wait(client, job['id'])['state'] == 'completed'
+        vid = job['video_id']
+        url = f'/api/videos/{vid}'
+        clips = [client.post(url + '/clips', json={'start': start, 'end': start + 2}).json()
+                 for start in (1, 5)]
+        video = get('videos', vid)
+        preview = main.managed_preview(video)
+        video.update(path=f'/old/Downloads/data/sources/{vid}', preview=f'/old/Downloads/data/cache/{vid}.mp4')
+        put('videos', video)
+        assert client.get(url + '/media', headers={'Range': 'bytes=0-127'}).content == preview.read_bytes()[:128]
+        for clip in clips:
+            assert client.get(f'/api/clips/{clip["id"]}/card-media/poster.jpg').status_code == 200
+
+    with TestClient(app) as client:
+        video = get('videos', vid)
+        assert (video['path'], video['preview']) == (f'sources/{vid}', f'cache/{vid}.mp4')
+        preview.unlink()
+        assert not client.get('/api/workspace').json()['videos'][0]['full_preview']
+        params = {'start': 1, 'end': 3, 'full_selection': True}
+        first = client.post(url + '/clip-preview', json=params).json()
+        assert wait(client, first['id'])['state'] == 'completed'
+        main.clip_preview_path(first['id']).unlink()
+        assert 'clip_preview' not in client.get('/api/workspace').json()['videos'][0]
+        replacement = client.post(url + '/clip-preview', json=params).json()
+        assert replacement['id'] != first['id']
+        assert wait(client, replacement['id'])['state'] == 'completed'
+        assert client.get(url + '/clip-preview/' + replacement['id']).status_code == 200
+        main.clip_preview_path(replacement['id']).write_bytes(b'broken cached preview')
+        retry = client.post(url + '/clip-preview', json={**params, 'failed_preview_id': replacement['id']}).json()
+        assert retry['id'] != replacement['id']
+        assert wait(client, retry['id'])['state'] == 'completed'
+        assert client.get(url + '/clip-preview/' + retry['id']).status_code == 200
+        assert not main.clip_preview_path(replacement['id']).exists()
+
+        main.managed_original(video).unlink()
+        assert 'Relink source' in client.get('/api/workspace').json()['videos'][0]['source_error']
+        assert client.get(url + '/media').status_code == 410
+        short = tmp_path / 'short.mp4'
+        subprocess.run(['ffmpeg', '-v', 'error', '-i', str(original), '-t', '2', '-c', 'copy', str(short)], check=True)
+        assert client.put(url + '/source', json={'path': str(short)}).status_code == 422
+        assert client.put(url + '/source', json={'path': str(original)}).json() == {'video_id': vid}
+        assert not get('videos', vid).get('clip_preview')
+        workspace = client.get('/api/workspace').json()
+        assert len(workspace['videos']) == 1 and workspace['videos'][0]['id'] == vid
+        assert 'source_error' not in workspace['videos'][0]
+        assert client.get(url + '/media', headers={'Range': 'bytes=0-127'}).content == original.read_bytes()[:128]
+        for clip in clips:
+            assert get('clips', clip['id']) == clip
+            assert client.get(f'/api/clips/{clip["id"]}/card-media/preview.mp4').status_code == 200
+        assert not any(job['kind'] == 'analyze' for job in workspace['jobs'])
+
+
+def test_video_tweet_rewrites_dialogue_using_full_clip_evidence(monkeypatch, tmp_path):
+    from app import context
+
+    transcript = (
+        "The trailer says the show starts at nine in the morning, JST.\n"
+        "Where is Japan? Is it in the east or the west?"
+    )
+    first = "Where is Japan? Is it in the east or the west?"
+    paraphrase = "Is Japan in the east or in the west?"
+    final = "Bro saw JST and unlocked the geography final."
+    visual = {'screen_text': '9AM JST'}
+    prompts = []
+    drafts = iter([
+        context.VideoTweet.model_construct(detail='JST', comedic_beat='A trailer time turns into a geography question.', tweet=first, alternate=paraphrase),
+        context.VideoTweet(detail='JST', comedic_beat='A trailer time turns into a geography question.', tweet=final, alternate=''),
+    ])
+
+    def generate(root, run, jid, prompt, schema, *, tokens, temperature=0):
+        if schema is context.VideoTweetReview:
+            return context.VideoTweetReview(choice=1)
+        prompts.append(prompt)
+        assert schema is context.VideoTweet
+        assert 'The trailer says the show starts at nine in the morning, JST.' in prompt
+        assert 'Where is Japan?' in prompt
+        assert '9AM JST' in prompt
+        return next(drafts)
+
+    monkeypatch.setattr(context, 'generate', generate)
+    assert context.draft_video_tweet(tmp_path, None, transcript, visual=visual) == final
+    assert len(prompts) == 2
+    assert 'rejected_lines' in prompts[-1] and paraphrase in prompts[-1]
+    assert not context.usable_video_tweet(final, transcript, previous=final)
+    assert not context.usable_video_tweet(' '.join(['word'] * 13), transcript)
+    assert not context.usable_video_tweet('Only four words here', transcript)
+    assert not context.usable_video_tweet('JST? That’s just a time zone, not a country.', transcript)
+    assert not context.usable_video_tweet('Ron just made a trailer look like homework.', transcript,
+                                          previous='Ron just made the doorway a background character.')
+    assert not context.usable_video_tweet('Where is Japan? This geography quiz came out of nowhere.', transcript)
+    drafts = iter([context.VideoTweet(
+        detail='JST', comedic_beat='A trailer time turns into a geography question.',
+        tweet='The controller just switched teams at match point.',
+        alternate=final,
+    )])
+    assert context.draft_video_tweet(tmp_path, None, transcript, visual=visual) == final
+    drafts = iter([context.VideoTweet(
+        detail='JST', comedic_beat='A trailer time turns into a geography question.',
+        tweet='JST just started a whole travel trend in 2024.',
+        alternate=final,
+    )])
+    assert context.draft_video_tweet(tmp_path, None, transcript, visual=visual) == final
+
+
+def test_video_tweet_retries_after_review_rejects_an_invented_event(monkeypatch, tmp_path):
+    from app import context
+
+    transcript = "The trailer starts at nine, JST. What does JST even mean?"
+    invented = 'JST made him rip up the schedule on stream'
+    accepted = 'jst already got him sitting a pop quiz'
+    drafts = iter([
+        context.VideoTweet(detail='JST', comedic_beat='The time zone confuses him.', tweet=invented, alternate=''),
+        context.VideoTweet(detail='JST', comedic_beat='The time zone confuses him.', tweet=accepted, alternate=''),
+    ])
+    reviews = []
+
+    def generate(root, run, jid, prompt, schema, *, tokens, temperature=0):
+        if schema is context.VideoTweet:
+            return next(drafts)
+        assert schema is context.VideoTweetReview
+        assert transcript in prompt
+        assert 'rejected_lines' not in prompt
+        reviews.append(prompt)
+        return context.VideoTweetReview(choice=0 if len(reviews) == 1 else 1)
+
+    monkeypatch.setattr(context, 'generate', generate)
+    assert context.draft_video_tweet(tmp_path, None, transcript) == accepted
+    assert invented in reviews[0] and accepted in reviews[1]
+
+
+def test_regenerate_video_tweet_uses_pending_trim_and_preserves_saved_editor(tmp_path, monkeypatch):
+    from app.editor import EditorSettings
+
+    monkeypatch.setattr(main, 'ROOT', tmp_path)
+    main.init_db()
+    editor = EditorSettings(layout='clipfrenzy', hook='My saved edit', show_quote=False).model_dump()
+    saved_track = [{'start': 2, 'end': 3, 'text': 'Already saved'}]
+    put('videos', {'id': 'source', 'duration': 20, 'path': 'sources/source', 'local': False})
+    put('clips', {'id': 'clip', 'video_id': 'source', 'start': 2, 'end': 4, 'revision': 0,
+                  'captions': [{'start': 0, 'end': 1, 'text': 'Already saved'}],
+                  'source_captions': saved_track, 'editor': editor, 'visual_context': {'screen_text': 'stale'}})
+    monkeypatch.setattr(main, 'model_ready', lambda root: True)
+    calls = []
+
+    def write_tweet(transcript, visual, *, note, previous, recent):
+        calls.append((transcript, visual, note, previous, recent))
+        return 'The itinerary just became a pop quiz.'
+
+    monkeypatch.setattr(main, 'generate_video_tweet', write_tweet)
+    with TestClient(app) as client:
+        jobs_before = all_rows('jobs')
+        pending = {'start': 5, 'end': 8, 'editor': {**editor, 'note': 'Reads the trip poster'},
+                   'source_captions': [
+                       {'start': 2, 'end': 3, 'text': 'Outside selection'},
+                       {'start': 5, 'end': 6, 'text': 'First line'},
+                       {'start': 7, 'end': 8, 'text': 'Last line'},
+                   ]}
+        response = client.post('/api/clips/clip/video-tweet', json=pending)
+        assert response.status_code == 200, response.text
+        assert response.json() == {'tweet': 'The itinerary just became a pop quiz.'}
+        assert calls == [('First line\nLast line', None, 'Reads the trip poster', 'My saved edit', [])]
+        clip = get('clips', 'clip')
+        assert clip['editor'] == editor and clip['source_captions'] == saved_track
+        assert all_rows('jobs') == jobs_before
+
+
+
+def test_decorative_metadata_uses_daytime_ranges_and_real_calendar_bounds():
+    from datetime import date, datetime
+
+    today = date(2026, 11, 29)
+    for index in range(200):
+        clip_id = f'sample-{index}'
+        metadata = main.decorative_metadata(clip_id, today)
+        assert metadata == main.decorative_metadata(clip_id, today)
+        hour = datetime.strptime(metadata['time'], '%I:%M %p').hour
+        assert hour < 3 or hour >= 12
+        assert date(2026, 1, 1) <= date.fromisoformat(metadata['date']) <= today
+        assert 1000 <= metadata['views'] <= 5000

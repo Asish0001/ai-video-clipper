@@ -42,15 +42,17 @@ The app also accepts a compatible local GGUF through the `CLIPPER_TEXT_MODEL` en
 
 ### Generate clips
 
-1. **Upload video**, **Open local video** with a full path, or choose an existing source. Opening a local file reads the original in place.
-2. Choose **Best moments**, **Funny reactions**, or **Gameplay highlights**, then click **Generate clips**. Clipper finds candidate peaks in the audio and optional visible chat, then ranks them using the selected type, Whisper transcripts, motion, and available visual cues. Open **Advanced** to change detection settings or mark the chat region on a still. Progress, Cancel, and Retry appear below **Generate clips**.
-3. **Suggested moments** shows a playable 9:16 preview, source timestamps, an overview, and TikTok post text when a draft is available. Use **Edit details** to save a title or overview change. New generations keep earlier suggestions.
+1. Use **Upload video**, select an existing source, or read the original in place with **Open local video**. To open in place, select the video in Finder, press Option–Command–C, and choose **Paste path** in Clipper.
+2. Choose **Best moments**, **Funny reactions**, or **Gameplay highlights**, then click **Generate clips**. Clipper finds candidate peaks in the audio and optional visible chat, then ranks them using the selected type, Whisper transcripts, motion, and available visual cues. Open **Advanced** to change detection settings or mark the chat region on a still. A purple progress bar appears beneath **Generate clips** immediately. It animates during unmeasured stages and fills as counted drafts or previews finish. **Cancel** and **Retry** appear beside the status when applicable.
+3. **Suggested moments** shows a playable 9:16 preview, source timestamps, an overview, and TikTok post text when a draft is available. Use **Edit details** to save a title or overview change. For ClipFrenzy clips, the card title is also the on-video tweet. New generations keep earlier suggestions.
 
 ### Edit a clip
 
-Use **Edit clip** to drag the trim handles or enter exact timestamps. Open **Framing** to choose **Full Frame** or place **Facecam + Main Video** regions. The editor preserves previously saved split layouts.
+Use **Edit clip** to drag the trim handles or enter exact timestamps. New clips start in **ClipFrenzy**. Upload the shared profile picture from the workspace header, then drag the profile and tweet independently in the editor and save their positions per clip. The charcoal post card includes a decorative Follow pill, engagement counts, time, date, and views. The editor, gallery, TikTok dialog, and MP4 use the same artwork. Turn on an exact transcript quote to include a second line. **Framing** also offers **Full Frame** and **Facecam + Main Video**.
 
-Subtitle timings stay anchored to the source as you change the trim. Correct subtitles, pick a style, and use **Show subtitles** to control their visibility in the preview and MP4. **Download SRT** uses the saved trim and caption track. Click **Save edits** to apply your changes. **Generate clip preview** creates a compatible excerpt when the browser cannot play a local source.
+The local model writes a 6–12-word reaction around one detail from the transcript or available visual cues. It reviews its drafts for copied dialogue, recap phrasing, and unsupported claims. Use **Regenerate** beside the on-video tweet to draft a new line for that clip, then **Save edits** to keep it.
+
+Subtitle timings stay anchored to the source as you change the trim. In ClipFrenzy, spoken subtitles sit in the center of the black space below the footage and are slightly larger than the tweet text. Correct subtitles, pick a style, and use **Show subtitles** to control their visibility in the preview and MP4. **Download SRT** uses the saved trim and caption track. Click **Save edits** to apply your changes. The editor automatically creates a playable excerpt if the saved preview is unavailable or the browser cannot decode the source. Use **Rebuild preview** to retry.
 
 ### Prepare a TikTok post
 
@@ -71,6 +73,7 @@ TikTok Inbox upload requires a registered developer app with the Content Posting
 - `backend/app/context.py`: local language model prompts and structured results.
 - `backend/app/transcribe.py`: isolated cancellable Whisper inference/model download subprocess.
 - `backend/app/editor.py`: saved edit models and portrait framing and subtitle filters.
+- `backend/app/branding.py`: ClipFrenzy profile, post artwork, and decorative metadata used by previews and exports.
 - `frontend/src/main.jsx`, `SuggestedClip.jsx`, `ClipEditor.jsx`, and `PrepareTikTokPost.jsx`: generation workspace, result cards, editor, and TikTok dialog.
 - `backend/tests/test_workflow.py`: synthetic media and API integration tests.
 
@@ -84,11 +87,12 @@ backend/data/
   sources/   # immutable uploaded originals, generated internal names
   cache/     # source and clip previews, posters, signal summaries, transcripts
   models/    # optional local drafting model
+  branding/  # current ClipFrenzy picture and earlier versions used by exports
   temp/      # temporary audio/frame/subtitle files, removed after each job
   exports/   # verified MP4 results
 ```
 
-Set `CLIPPER_DATA` in the launching shell to relocate the workspace. `.env.example` documents variables; it is not automatically loaded. Back up the data directory while the server is stopped. **Open local video** requires the original to be outside the data directory, so clearing that directory leaves it intact. If the original is moved, removed, or changed, restore it or use **Open local video** again with its current path. All media URLs resolve saved IDs. Host and Origin checks limit access to the local browser. Keep the server bound to loopback.
+Set `CLIPPER_DATA` in the launching shell to relocate the workspace. `.env.example` documents variables; it is not automatically loaded. Back up the data directory while the server is stopped. **Open local video** requires the original to be outside the data directory, so clearing that directory leaves it intact. Managed uploads and previews resolve from the current data folder after a workspace move. If an original is unavailable, select the saved video and use **Relink source** with its full path. This updates the source for all of its clips and keeps their edits. The editor prepares a missing preview on demand. All media URLs resolve saved IDs. Host and Origin checks limit access to the local browser. Keep the server bound to loopback.
 
 FFmpeg writes low-rate audio/frame samples to temporary disk for both local and uploaded sources. Python reads bounded blocks and keeps per-second summaries in memory. The audio and chat caches use the video ID, signal type, extractor version, and chat rectangle. Ranking uses the current settings. Each local video keeps its most recent clip preview. Files interrupted by a hard crash may remain under temp. With the app stopped, you can delete the contents of `data/temp`. Source videos and old exports are retained.
 
@@ -126,3 +130,19 @@ See `VERIFICATION.md` for what was actually checked and remaining blockers. From
 - For subtitled exports, use `ffmpeg-full` with libass filters. Install fonts covering the language if subtitle glyphs are missing.
 - Job interrupted by restart: submit it again. Failed/cancelled jobs terminate loading states. Completed outputs are verified with ffprobe.
 - SQLite/permission/disk error: ensure the data directory is writable and disk has room for uploaded source, proxy, temporary samples and exports. This MVP has no disk quota or cleanup UI.
+
+## Project timeline
+
+### November 29, 2026
+
+- Made **Prepare MP4** render on demand and reuse matching TikTok exports. Grouped the download, caption copy, and TikTok Studio actions.
+- Restored playback after the workspace move. Added **Relink source**, native editor playback for Full Frame and ClipFrenzy, and recovery for missing or rejected previews. Verified playback and decoded audio across 11 saved clips in Safari.
+- Added the purple generation status bar with stage counts, Cancel, and Retry, plus **Paste path** for originals opened in place.
+- Added ClipFrenzy as the default for new clips. The charcoal post card has a shared profile picture, optional transcript quote, decorative Follow and engagement, and a time, date, and views row. Profile and tweet positions are saved per clip.
+- Linked the editable card title to the on-video tweet. New clips and **Regenerate** share one local generator for short, grounded reactions, and the editor previews the line before saving.
+- Centered larger spoken subtitles below the footage and checked the finished artwork and captions in fresh 1080 × 1920 MP4s.
+
+### November 28, 2026
+
+- Simplified clip generation around three clip types and added playable vertical previews in a single-column results list.
+- Added editable titles, clip overviews, TikTok draft prefill, and the **Prepare TikTok post** dialog.

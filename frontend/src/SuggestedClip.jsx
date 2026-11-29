@@ -44,7 +44,7 @@ function ClipPlayer({path, ready, onPlay}) {
 }
 
 export default function SuggestedClip({
-  clip, label, index, formatTime, selected, sourceReady, busy, api, refresh, onEdit, onDelete, onPlay, onPrepare,
+  clip, sourceRevision, avatarId, label, index, formatTime, selected, sourceReady, busy, api, refresh, onEdit, onDelete, onPlay, onPrepare,
 }) {
   const card = useRef(null);
   const [nearby, setNearby] = useState(false);
@@ -57,6 +57,7 @@ export default function SuggestedClip({
   const [detailsError, setDetailsError] = useState('');
   const [preparingPost, setPreparingPost] = useState(false);
   const draft = (draftResponse?.revision === clip.revision ? draftResponse.result : null) ?? clip.suggested_post;
+  const branded = clip.editor?.layout === 'clipfrenzy';
   const manualPost = clip.editor?.post;
   const post = manualPost ?? draft?.post ?? clip.suggested_post?.post;
   const postText = formatPostText(post);
@@ -65,7 +66,8 @@ export default function SuggestedClip({
   const draftStatus = manualPost ? 'ready' : draft?.status ?? 'needs_note';
   const title = clip.title || draft?.title || (clip.score === null ? 'Manual clip' : label || 'Suggested clip') + ' ' + (index + 1);
   const overview = clip.overview ?? draft?.overview ?? '';
-  const mediaPath = asset => `/api/clips/${clip.id}/card-media/${asset}?v=${clip.revision ?? 0}`;
+  const mediaVersion = [clip.revision, sourceRevision, clip.editor?.layout === 'clipfrenzy' ? avatarId : null].join(':');
+  const mediaPath = asset => `/api/clips/${clip.id}/card-media/${asset}?v=${encodeURIComponent(mediaVersion)}`;
 
   useEffect(() => {
     if (!('IntersectionObserver' in window)) {
@@ -144,7 +146,7 @@ export default function SuggestedClip({
   const durationLabel = duration >= 60 ? formatTime(duration) : Number(duration.toFixed(1)) + ' s';
   return <article ref={card} className={'result-card' + (selected ? ' result-selected' : '')}
     aria-labelledby={'title-' + clip.id}>
-    {sourceReady ? <ClipPlayer key={clip.revision} path={mediaPath} ready={nearby} onPlay={onPlay}/> :
+    {sourceReady ? <ClipPlayer key={mediaVersion} path={mediaPath} ready={nearby} onPlay={onPlay}/> :
       <div className="result-player result-unavailable">Source unavailable</div>}
     <div className="result-details">
       {label && <span className="result-type">{label}</span>}
@@ -160,7 +162,8 @@ export default function SuggestedClip({
         <div><dt>Duration</dt><dd>{durationLabel}</dd></div>
       </dl>
       {details ? <form className="result-detail-form" onSubmit={saveDetails}>
-        <label>Clip title<input required maxLength={100} value={details.title}
+        <label>{branded ? 'Clip title and on-video tweet' : 'Clip title'}
+          <input required maxLength={branded ? 140 : 100} value={details.title}
           onChange={event => setDetails({...details, title: event.target.value})}/></label>
         <label>Clip overview<textarea maxLength={450} value={details.overview}
           onChange={event => setDetails({...details, overview: event.target.value})}/></label>
@@ -188,11 +191,11 @@ export default function SuggestedClip({
       </div>
       <button type="button" className="result-delete" disabled={busy} onClick={onDelete} aria-label={'Delete ' + title}>Delete</button>
     </div>
-    {preparingPost && <PrepareTikTokPost clipId={clip.id} mediaRevision={clip.revision} title={title} postText={postText}
+    {preparingPost && <PrepareTikTokPost clipId={clip.id} mediaRevision={mediaVersion} title={title} postText={postText}
       sourceReady={sourceReady} api={api} refresh={refresh}
       draftStatus={draftStatus} draftPending={draftPending} onDraft={requestDraft}
       onClose={() => setPreparingPost(false)}
-      preview={sourceReady ? <ClipPlayer key={clip.revision} path={mediaPath} ready onPlay={onPlay}/> :
+      preview={sourceReady ? <ClipPlayer key={mediaVersion} path={mediaPath} ready onPlay={onPlay}/> :
         <div className="result-player result-unavailable">Source unavailable</div>}/>}
   </article>;
 }
