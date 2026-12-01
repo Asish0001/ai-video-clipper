@@ -424,7 +424,8 @@ def test_generation_changes_order_with_clip_type(tmp_path, monkeypatch):
 
     monkeypatch.setattr(main, 'suggested_post', draft)
 
-    def write_tweet(transcript, visual, *, recent, jid):
+    def write_tweet(transcript, visual, *, recent, descriptions, jid):
+        assert 'Sample moment' in descriptions
         if recent:
             assert len(recent) == 1
         return 'The setup deserves its own laugh track.' if 'prank' in transcript else 'Respawn just filed a comeback request.'
@@ -470,7 +471,7 @@ def test_generation_changes_order_with_clip_type(tmp_path, monkeypatch):
             assert len(clips) == 2 and all(c['clip_type'] == clip_type and c['transcribed'] for c in clips)
             assert expected in clips[0]['captions'][0]['text']
             assert expected in clips[0]['suggested_post']['post']['description']
-            assert clips[0]['title'] == clips[0]['editor']['hook']
+            assert clips[0]['title'] == 'Sample moment'
             assert clips[0]['overview'] == 'The clip captures a distinct event.'
             assert steps[-2:] == [{'current': 1, 'total': 2}, {'current': 2, 'total': 2}]
             assert all(clip['editor']['layout'] == 'clipfrenzy' for clip in clips)
@@ -492,7 +493,7 @@ def test_generation_changes_order_with_clip_type(tmp_path, monkeypatch):
                     reopened = next(item for item in client.get('/api/workspace').json()['clips']
                                     if item['id'] == clip['id'])
                     assert reopened['editor'] == editor
-                    assert reopened['title'] == editor['hook']
+                    assert reopened['title'] == 'Sample moment'
                     poster = client.get(media_url + '/card-media/poster.jpg')
                     assert poster.status_code == 200 and Image.open(BytesIO(poster.content)).size == (360, 640)
                     job = client.post(media_url + '/export?tiktok=true', json={}).json()
@@ -558,11 +559,12 @@ def test_generation_changes_order_with_clip_type(tmp_path, monkeypatch):
             edited = client.put(clip_url + '/details', json={
                 'title': 'My specific title', 'overview': 'My revised overview.',
             }).json()
-            assert edited['title'] == edited['editor']['hook'] == 'My specific title'
-            assert edited['revision'] == before_details['revision'] + 1
+            assert edited['gallery_title'] == 'My specific title'
+            assert edited['editor']['hook'] == before_details['editor']['hook']
+            assert edited['revision'] == before_details['revision']
             assert client.post(clip_url + '/suggested-post').json() == clips[0]['suggested_post']
             reopened = next(c for c in client.get('/api/workspace').json()['clips'] if c['id'] == edited['id'])
-            assert reopened['title'] == edited['title'] and reopened['overview'] == 'My revised overview.'
+            assert reopened['title'] == edited['gallery_title'] and reopened['overview'] == 'My revised overview.'
 
 
 def test_draft_uses_full_evidence_and_discards_dialogue_tags(monkeypatch):
@@ -727,7 +729,7 @@ def test_video_tweet_rewrites_dialogue_using_full_clip_evidence(monkeypatch, tmp
         if schema is context.VideoTweetReview:
             return context.VideoTweetReview(choice=1)
         prompts.append(prompt)
-        assert schema is context.VideoTweet
+        assert schema in (context.VideoTweet, context.VideoTweetRetry)
         assert 'The trailer says the show starts at nine in the morning, JST.' in prompt
         assert 'Where is Japan?' in prompt
         assert '9AM JST' in prompt
@@ -736,7 +738,8 @@ def test_video_tweet_rewrites_dialogue_using_full_clip_evidence(monkeypatch, tmp
     monkeypatch.setattr(context, 'generate', generate)
     assert context.draft_video_tweet(tmp_path, None, transcript, visual=visual) == final
     assert len(prompts) == 2
-    assert 'rejected_lines' in prompts[-1] and paraphrase in prompts[-1]
+    assert 'specific_moment' in prompts[-1] and 'is japan in' in prompts[-1]
+    assert paraphrase not in prompts[-1]
     assert not context.usable_video_tweet(final, transcript, previous=final)
     assert not context.usable_video_tweet(' '.join(['word'] * 13), transcript)
     assert not context.usable_video_tweet('Only four words here', transcript)
@@ -771,7 +774,7 @@ def test_video_tweet_retries_after_review_rejects_an_invented_event(monkeypatch,
     reviews = []
 
     def generate(root, run, jid, prompt, schema, *, tokens, temperature=0):
-        if schema is context.VideoTweet:
+        if schema in (context.VideoTweet, context.VideoTweetRetry):
             return next(drafts)
         assert schema is context.VideoTweetReview
         assert transcript in prompt
@@ -782,6 +785,161 @@ def test_video_tweet_retries_after_review_rejects_an_invented_event(monkeypatch,
     monkeypatch.setattr(context, 'generate', generate)
     assert context.draft_video_tweet(tmp_path, None, transcript) == accepted
     assert invented in reviews[0] and accepted in reviews[1]
+
+
+def test_video_tweet_skips_transcript_opening_reused_opening_and_fragments(monkeypatch, tmp_path):
+    from app import context
+
+    transcript = 'She pulled the lever and waited.\nDeadass, the bridge finally lowered.'
+    recent = ['Bro saw a checkpoint and called it a holiday.'] + [
+        f'Reaction {i} has a different opening.' for i in range(5)
+    ]
+    duplicate = 'Bro saw the bridge and unlocked a new shortcut.'
+    complete = 'That bridge took its sweet time making an entrance.'
+    drafts = iter([
+        context.VideoTweet(detail='bridge', comedic_beat='The bridge lowered after a wait.',
+                           tweet=duplicate, alternate='She pulled the lever for a bridge worthy of'),
+        context.VideoTweetRetry(tweet=complete),
+    ])
+
+    def generate(root, run, jid, prompt, schema, **kwargs):
+        assert 'bro saw a checkpoint and' in prompt
+        if schema is context.VideoTweetReview:
+            assert 'Deadass' in prompt
+            assert complete in prompt
+            assert duplicate not in prompt
+            return context.VideoTweetReview(choice=1)
+        assert 'Deadass' not in prompt
+        return next(drafts)
+
+    monkeypatch.setattr(context, 'generate', generate)
+    assert context.draft_video_tweet(tmp_path, None, transcript, recent=recent) == complete
+    assert not context.usable_video_tweet('This bridge kept everyone waiting because', transcript)
+    assert context.draft_video_tweet(tmp_path, None, '', visual={'scene_changes': 2}) is None
+
+
+def test_video_tweet_retries_descriptive_copy_with_the_specific_moment(monkeypatch, tmp_path):
+    from app import context
+
+    transcript = '\n'.join([
+        'Welcome back, today we are checking out the airport.',
+        'I still have to find the next mission.',
+        'This parking lot really goes on forever.',
+        "I'm ducking so they don’t see me.",
+        'Let’s see if the metal detector can still see me.',
+    ])
+    title = 'Ducking Through the Airport Metal Detector'
+    overview = 'The player crouches as they approach the metal detector.'
+    beat = 'The player tries to hide by crouching at the metal detector.'
+    reaction = 'that detector never got the memo about stealth mode 😭'
+    drafts = iter([
+        context.VideoTweet(detail='detector', comedic_beat=beat, tweet=title, alternate=overview),
+        context.VideoTweet(detail='detector', comedic_beat=beat, tweet=reaction, alternate=''),
+    ])
+    prompts = []
+
+    def generate(root, run, jid, prompt, schema, **kwargs):
+        if schema is context.VideoTweetReview:
+            assert reaction in prompt
+            assert 'descriptive_wording' in prompt
+            return context.VideoTweetReview(choice=1)
+        prompts.append(prompt)
+        return next(drafts)
+
+    monkeypatch.setattr(context, 'generate', generate)
+    assert context.draft_video_tweet(tmp_path, None, transcript, descriptions=(title, overview)) == reaction
+    assert 'specific_moment' in prompts[1] and beat in prompts[1]
+    assert 'next mission' in prompts[0] and 'next mission' not in prompts[1]
+    assert context.copies_tweet_description('Ducking Through Airport Metal Detector',
+                                           ('Ducking Through Airport Metal Detector in live',))
+    assert context.copies_tweet_description('A person speaks in disbelief as they realize they’re in an unexpected location',
+                                           ('A person speaks in disbelief as they realize they’re in an unexpected location, saying more.',))
+    assert context.copies_tweet_description('Actually, bro, you’re the only one who knows what that means.',
+                                           (context.VIDEO_TWEET_REFERENCE,))
+    banana = 'I balanced a banana on my controller. The banana fell straight into my coffee.'
+    assert context.copies_tweet_description('Banana fell straight into coffee, deadass.', (banana,))
+    assert not context.copies_tweet_description(
+        'Nobody told that controller it was making a smoothie', (banana,))
+    assert context.usable_video_tweet(
+        'Fourth guard claps? Bro, that’s the most awkward peace treaty ever.',
+        'He rolls the ball down the hallway.\nThe fourth guard claps for him.',
+    )
+
+
+def test_legacy_clipfrenzy_title_does_not_mask_missing_hook(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, 'DB', tmp_path / 'hooks.sqlite3')
+    with TestClient(app) as client:
+        put('videos', {'id': 'source', 'duration': 100, 'path': 'sources/source', 'width': 320, 'height': 180})
+        clip = put('clips', {
+            'id': 'legacy', 'video_id': 'source', 'job_id': 'generated', 'clip_type': 'best',
+            'start': 62.5, 'end': 85, 'title': 'This whole opening line is just cut off at',
+            'editor': main.EditorSettings(layout='clipfrenzy', hook='  ').model_dump(),
+            'captions': [{'start': 0, 'end': 2, 'text': 'This whole opening line is just cut off at the wrong word.'}],
+            'revision': 0,
+        })
+        assert main.fallback_clip_details(clip, {})['title'] == 'Best moments at 1:02'
+        assert client.get('/api/workspace').json()['clips'][0]['title'] == 'Best moments at 1:02'
+        options = main.tiktok_options(clip)
+        assert options['editor']['brand']['hook'] == ''
+        before_key = main.portrait_export_key(clip, options)
+        url = '/api/clips/legacy/details'
+        assert client.put(url, json={'overview': 'Edited the overview.'}).json()['editor']['hook'] == '  '
+        title = 'A sudden interruption ends the attempt'
+        hook = 'that interruption had perfect timing for ruining the attempt'
+        response = client.put(url, json={'title': title, 'hook': hook, 'overview': 'Edited the overview.',
+                                         'only_if_hook_missing': True})
+        assert response.status_code == 200
+        saved = response.json()
+        assert saved['editor']['hook'] == hook
+        assert saved['revision'] == 1
+        assert saved['start'] == clip['start']
+        assert client.get('/api/workspace').json()['clips'][0]['title'] == title
+        options = main.tiktok_options(saved)
+        assert options['editor']['brand']['hook'] == hook
+        assert main.portrait_export_key(saved, options) != before_key
+        conflict = client.put(url, json={'title': 'Replacement', 'hook': 'Overwrite', 'overview': '',
+                                         'only_if_hook_missing': True})
+        assert conflict.status_code == 409
+        assert get('clips', 'legacy') == saved
+
+
+def test_missing_tweet_stays_separate_from_description_and_supports_inline_edits(tmp_path, monkeypatch):
+    from io import BytesIO
+    from PIL import Image
+
+    monkeypatch.setattr(main, 'DB', tmp_path / 'tweets.sqlite3')
+    main.init_db()
+    editor = main.EditorSettings(layout='clipfrenzy').model_dump()
+    clip = {'video_id': 'source', 'job_id': 'batch', 'start': 15, 'end': 75, 'revision': 0,
+            'captions': [{'start': 1, 'end': 3, 'text': "Wait, no, they're hiding something."}],
+            'overview': 'The narrator suspects Rockstar is hiding something in the game.',
+            'editor': editor}
+    put('clips', {**clip, 'id': 'missing', 'gallery_title': 'Rockstar Hiding Something'})
+    put('clips', {**clip, 'id': 'edited', 'gallery_title': 'Rockstar Hiding Something',
+                  'editor': {**editor, 'hook': 'My existing tweet'}})
+    put('clips', {**clip, 'id': 'copied', 'title': "Wait, no, they're hiding something",
+                  'overview': 'The clip includes the line “Wait, no, they’re hiding something.”'})
+
+    with TestClient(app) as client:
+        saved = get('clips', 'missing')
+        assert (saved['editor']['hook'], saved['revision']) == ('', 0)
+        assert get('clips', 'edited')['editor']['hook'] == 'My existing tweet'
+        assert get('clips', 'copied')['editor']['hook'] == ''
+
+        url = '/api/clips/missing'
+        hook = 'Rockstar turned a boat ride into a mystery'
+        response = client.get(url + '/tweet-preview', params={'hook': hook})
+        assert response.status_code == 200
+        assert Image.open(BytesIO(response.content)).size == (360, 240)
+        assert response.content != client.get(url + '/tweet-preview', params={'hook': saved['editor']['hook']}).content
+        assert get('clips', 'missing') == saved
+
+        updated = client.put(url + '/details', json={'hook': hook}).json()
+        assert updated['editor']['hook'] == hook
+        assert updated['overview'] == clip['overview']
+        assert updated['gallery_title'] == 'Rockstar Hiding Something'
+        kept = client.put(url + '/review', json={'decision': 'kept', 'hook': 'My final inline tweet'}).json()
+        assert (kept['review_status'], kept['editor']['hook']) == ('kept', 'My final inline tweet')
 
 
 def test_regenerate_video_tweet_uses_pending_trim_and_preserves_saved_editor(tmp_path, monkeypatch):
@@ -798,7 +956,7 @@ def test_regenerate_video_tweet_uses_pending_trim_and_preserves_saved_editor(tmp
     monkeypatch.setattr(main, 'model_ready', lambda root: True)
     calls = []
 
-    def write_tweet(transcript, visual, *, note, previous, recent):
+    def write_tweet(transcript, visual, *, note, previous, recent, descriptions):
         calls.append((transcript, visual, note, previous, recent))
         return 'The itinerary just became a pop quiz.'
 
@@ -819,6 +977,76 @@ def test_regenerate_video_tweet_uses_pending_trim_and_preserves_saved_editor(tmp
         assert clip['editor'] == editor and clip['source_captions'] == saved_track
         assert all_rows('jobs') == jobs_before
 
+
+
+def test_editor_review_saves_edits_and_keeps_suggestion_order(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, 'DB', tmp_path / 'review.sqlite3')
+    with TestClient(app) as client:
+        put('videos', {'id': 'review-source', 'duration': 20, 'path': 'sources/review-source'})
+        for ident in ('second', 'first'):
+            put('clips', {'id': ident, 'video_id': 'review-source', 'start': 1, 'end': 6,
+                          'revision': 0, 'captions': []})
+
+        clips = client.get('/api/workspace').json()['clips']
+        assert [(clip['id'], clip['review_status']) for clip in clips] == [
+            ('first', 'unreviewed'), ('second', 'unreviewed')]
+
+        url = '/api/clips/second/editor'
+        edit = {'start': 2, 'end': 5, 'editor': {'layout': 'clipfrenzy', 'hook': 'Edited hook'}}
+        assert client.put(url, json={**edit, 'end': 21, 'review_status': 'kept'}).status_code == 422
+        assert client.put(url, json={**edit, 'review_status': 'invalid'}).status_code == 422
+        assert get('clips', 'second')['start'] == 1
+        assert 'review_status' not in get('clips', 'second')
+
+        response = client.put(url, json={**edit, 'review_status': 'kept'})
+        assert response.status_code == 200
+        assert response.json()['review_status'] == 'kept'
+        assert client.put(url, json=edit).json()['review_status'] == 'kept'
+        assert client.put(url, json={**edit, 'review_status': 'skipped'}).json()['review_status'] == 'skipped'
+
+    with TestClient(app) as client:
+        clips = client.get('/api/workspace').json()['clips']
+        assert [(clip['id'], clip['review_status']) for clip in clips] == [
+            ('first', 'unreviewed'), ('second', 'skipped')]
+        assert (clips[1]['start'], clips[1]['end'], clips[1]['title']) == (2, 5, 'Edited hook')
+
+
+def test_review_queue_saves_edits_and_persists_rotation(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, 'DB', tmp_path / 'queue.sqlite3')
+    with TestClient(app) as client:
+        put('videos', {'id': 'queue-source', 'duration': 20, 'path': 'sources/queue-source'})
+        for ident in ('third', 'second', 'first'):
+            put('clips', {'id': ident, 'video_id': 'queue-source', 'start': 1, 'end': 6,
+                          'revision': 0, 'captions': []})
+
+        url = '/api/clips/first/review'
+        edit = {'start': 2, 'end': 5, 'editor': {'layout': 'clipfrenzy', 'hook': 'Edited hook'}}
+        details = {'title': 'Edited title', 'overview': 'Edited overview'}
+        failed = client.put(url, json={'decision': 'skipped', 'edit': {**edit, 'end': 21}, 'details': details})
+        assert failed.status_code == 422
+        unchanged = get('clips', 'first')
+        assert unchanged['start'] == 1 and 'review_position' not in unchanged and 'gallery_title' not in unchanged
+
+        skipped = client.put(url, json={'decision': 'skipped', 'edit': edit, 'details': details}).json()
+        assert (skipped['review_status'], skipped['review_position']) == ('skipped', 1)
+        assert (skipped['start'], skipped['title'], skipped['editor']['hook']) == (2, 'Edited title', 'Edited hook')
+        for position, ident in enumerate(('second', 'third'), 2):
+            outcome = client.put(f'/api/clips/{ident}/review', json={'decision': 'skipped'}).json()
+            assert outcome['review_position'] == position
+
+    with TestClient(app) as client:
+        clips = client.get('/api/workspace').json()['clips']
+        assert [clip['id'] for clip in sorted(clips, key=lambda clip: clip['review_position'])] == [
+            'first', 'second', 'third']
+        kept = client.put(url, json={'decision': 'kept', 'edit': {**edit, 'start': 3}}).json()
+        assert (kept['review_status'], kept['start'], kept['title']) == ('kept', 3, 'Edited title')
+        assert client.put(url, json={'decision': 'skipped'}).status_code == 409
+        assert client.delete('/api/clips/second').status_code == 200
+
+    with TestClient(app) as client:
+        clips = {clip['id']: clip for clip in client.get('/api/workspace').json()['clips']}
+        assert set(clips) == {'first', 'third'}
+        assert clips['first']['review_status'] == 'kept' and clips['third']['review_position'] == 3
 
 
 def test_decorative_metadata_uses_daytime_ranges_and_real_calendar_bounds():

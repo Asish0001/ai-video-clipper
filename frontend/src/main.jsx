@@ -14,6 +14,7 @@ const types = {
   gameplay: ['Gameplay highlights', 'Clutch plays, wins, and turning points'],
 };
 const terminal = ['completed', 'failed', 'cancelled'];
+const reviewPosition = clip => clip.review_position ?? (clip.review_status === 'skipped' ? 0 : -1);
 const time = s => {
   const tenths = Math.round(s * 10);
   return Math.floor(tenths / 600) + ':' + ((tenths % 600) / 10).toFixed(1).padStart(4, '0');
@@ -117,6 +118,11 @@ function App() {
   const [data, setData] = useState({videos: [], clips: [], jobs: [], exports: []});
   const [vid, setVid] = useState('');
   const [cid, setCid] = useState('');
+  const [clipView, setClipView] = useState('queue');
+  const [savedId, setSavedId] = useState('');
+  const [reviewing, setReviewing] = useState(false);
+  const [reviewError, setReviewError] = useState('');
+  const [reviewNotice, setReviewNotice] = useState('');
   const [settings, setSettings] = useState(initial);
   const [sourceForm, setSourceForm] = useState(false);
   const [relinking, setRelinking] = useState(false);
@@ -133,10 +139,16 @@ function App() {
   const localPath = useRef(null);
   const profileUpload = useRef(null);
   const activePreview = useRef(null);
+  const queueHeading = useRef(null);
+  const editorRef = useRef(null);
+  const restoreSource = useRef(new URLSearchParams(window.location.search).get('video'));
   const workspaceRequests = useRef({started: 0, applied: 0});
   const video = data.videos.find(v => v.id === vid);
   const clips = data.clips.filter(c => c.video_id === vid);
-  const clip = clips.find(c => c.id === cid);
+  const queue = clips.filter(c => c.review_status !== 'kept').sort((a, b) => reviewPosition(a) - reviewPosition(b));
+  const savedClips = clips.filter(c => c.review_status === 'kept');
+  const current = clipView === 'queue' ? queue[0] : savedClips.find(c => c.id === savedId) ?? savedClips[0];
+  const clip = current?.id === cid ? current : undefined;
   const jobs = data.jobs.filter(j => j.video_id === vid || j.clip?.video_id === vid);
   const exports = data.exports.filter(e => e.video_id === vid);
   const sourceReady = Boolean(video?.ready && !video.source_error);
@@ -166,6 +178,10 @@ function App() {
       if (request > requests.applied) {
         requests.applied = request;
         setData(snapshot);
+        if (restoreSource.current) {
+          const source = snapshot.videos.find(item => item.id === restoreSource.current);
+          selectSource(source?.id ?? '', source);
+        }
       }
     } catch (e) {if (request > requests.applied) setError(e.message);}
   }
@@ -174,14 +190,23 @@ function App() {
     const timer = setInterval(refresh, generating ? 500 : 1500);
     return () => clearInterval(timer);
   }, [generating]);
-  function selectSource(id) {
+  function selectSource(id, source = data.videos.find(item => item.id === id)) {
+    restoreSource.current = null;
+    const url = new URL(window.location.href);
+    if (id) url.searchParams.set('video', id);
+    else url.searchParams.delete('video');
+    window.history.replaceState(null, '', url);
     setVid(id);
     setCid('');
+    setClipView('queue');
+    setSavedId('');
+    setReviewError('');
+    setReviewNotice('');
     setRelinking(false);
     setReplacement('');
     setUnsupported('');
     setFailedPreview('');
-    setSettings({...initial, ...data.videos.find(item => item.id === id)?.settings});
+    setSettings({...initial, ...source?.settings});
     setError('');
   }
   async function action(work) {
@@ -190,6 +215,54 @@ function App() {
     try {await work(); await refresh();}
     catch (e) {setError(e.message);}
     finally {setBusy(false);}
+  }
+
+  async function reviewClip(decision, details, hook) {
+    const id = current.id;
+    setReviewing(true);
+    setReviewError('');
+    setReviewNotice('');
+    try {
+      const base = '/clips/' + id;
+      let updated = null;
+      if (decision === 'trash') {
+        await api(base, undefined, 'DELETE');
+      } else {
+        const edit = editorRef.current?.pendingEdits() ?? null;
+        const description = details ? {...details, title: details.title.trim() || null} : null;
+        updated = await api(base + '/review', {decision, edit, details: description, hook}, 'PUT');
+      }
+      const requests = workspaceRequests.current;
+      requests.applied = ++requests.started;
+      setData(snapshot => ({
+        ...snapshot,
+        clips: updated ? snapshot.clips.map(item => item.id === id ? updated : item) :
+          snapshot.clips.filter(item => item.id !== id),
+      }));
+      activePreview.current?.pause();
+      setCid('');
+      setReviewNotice({kept: 'Clip moved to Saved clips.', skipped: 'Clip moved to the back of the queue.',
+        trash: 'Clip trashed.'}[decision]);
+      queueHeading.current?.focus();
+      refresh();
+      return true;
+    } catch (e) {
+      setReviewError(e.message);
+    } finally {
+      setReviewing(false);
+    }
+  }
+
+  function selectClipView(view, id = '') {
+    action(async () => {
+      const edit = editorRef.current?.pendingEdits();
+      if (edit) await api('/clips/' + clip.id + '/editor', edit, 'PUT');
+      setClipView(view);
+      setSavedId(id);
+      setCid('');
+      setReviewError('');
+      setReviewNotice('');
+    });
   }
   async function generate(settingsToUse) {
     setSubmitting(vid);
@@ -256,7 +329,7 @@ function App() {
             });
           }}/>
           {data.videos.length > 0 && <select aria-label="Source video" value={vid}
-            onChange={event => selectSource(event.target.value)} disabled={busy}>
+            onChange={event => selectSource(event.target.value)} disabled={busy || reviewing}>
             <option value="">Choose an existing video</option>
             {data.videos.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
           </select>}
@@ -372,34 +445,59 @@ function App() {
         </label>}
       </details>
     </section>
-    {vid && <section className="panel">
-      <div className="panelhead"><h2>Suggested moments <span className="count">{clips.length}</span></h2>
-        <button disabled={!sourceReady || busy} onClick={() => action(async () => {
+    {vid && <section className="panel" aria-labelledby="clip-workspace-heading">
+      <div className="panelhead">
+        <h2 id="clip-workspace-heading" ref={queueHeading} tabIndex={-1}>
+          {clipView === 'queue' ? 'Review queue' : 'Saved clips'}
+        </h2>
+        <button disabled={!sourceReady || busy || reviewing} onClick={() => action(async () => {
+          const edit = editorRef.current?.pendingEdits();
+          if (edit) await api('/clips/' + clip.id + '/editor', edit, 'PUT');
           const result = await api(videoPath + '/clips', {start: 0, end: Math.min(30, video.duration)});
-          setCid(result.id);
+          setClipView('queue');
+          setCid(queue.length ? '' : result.id);
         })}>Manual clip</button>
       </div>
-      {!clips.length ? <p className="muted">{analysis?.state === 'completed' ? 'No sustained peaks produced clips.' : 'Generated clips appear here.'}</p> :
-        <div className="result-list">{clips.map((item, index) =>
-          <SuggestedClip key={item.id} clip={item} sourceRevision={video?.media_revision} avatarId={data.avatar_id} index={index} label={types[item.clip_type]?.[0]}
-            formatTime={time} selected={cid === item.id} sourceReady={sourceReady} busy={busy} api={api} refresh={refresh}
-            onPrepare={() => activePreview.current?.pause()}
-            onPlay={element => {
-              if (activePreview.current !== element) activePreview.current?.pause();
-              activePreview.current = element;
-            }}
-            onEdit={() => {
-              activePreview.current?.pause();
-              if (cid === item.id) document.getElementById('clip-editor')?.scrollIntoView({block: 'start'});
-              else setCid(item.id);
-            }}
-            onDelete={() => action(async () => {
-              await api('/clips/' + item.id, undefined, 'DELETE');
-              setCid(selected => selected === item.id ? '' : selected);
-            })}/>)}</div>}
+      <div className="editor-buttons clip-views" role="group" aria-label="Clip views">
+        <button type="button" aria-pressed={clipView === 'queue'} disabled={busy || reviewing}
+          onClick={() => selectClipView('queue')}>Review queue <span className="count">{queue.length}</span></button>
+        <button type="button" aria-pressed={clipView === 'saved'} disabled={busy || reviewing}
+          onClick={() => selectClipView('saved', savedId)}>Saved clips <span className="count">{savedClips.length}</span></button>
+      </div>
+      {reviewNotice && <p className="editor-notice" role="status">{reviewNotice}</p>}
+      {reviewError && <p className="error-text" role="alert">{reviewError}</p>}
+      {clipView === 'saved' && savedClips.length > 1 && <ul className="saved-clip-list">
+        {savedClips.map((item, index) => <li key={item.id}>
+          <button type="button" aria-pressed={current?.id === item.id} disabled={busy || reviewing}
+            onClick={() => selectClipView('saved', item.id)}>
+            {item.title || (item.score === null ? 'Manual clip' : 'Clip') + ' ' + (index + 1)}
+            <small>{time(item.start)} – {time(item.end)}</small>
+          </button>
+        </li>)}
+      </ul>}
+      {current ? <SuggestedClip key={current.id} clip={current} sourceRevision={video?.media_revision}
+        avatarId={data.avatar_id} index={clips.indexOf(current)} label={types[current.clip_type]?.[0]}
+        formatTime={time} selected={cid === current.id} sourceReady={sourceReady} busy={busy || reviewing}
+        api={api} refresh={refresh} onPrepare={() => activePreview.current?.pause()}
+        onPlay={element => {
+          if (activePreview.current !== element) activePreview.current?.pause();
+          activePreview.current = element;
+        }}
+        onEdit={() => {
+          activePreview.current?.pause();
+          if (cid === current.id) document.getElementById('clip-editor')?.scrollIntoView({block: 'start'});
+          else setCid(current.id);
+        }}
+        onReview={clipView === 'queue' ? reviewClip : undefined}
+        onDelete={() => reviewClip('trash')}/> :
+        <p className="muted">{clipView === 'saved' ? 'Kept clips appear here.' : 'Review queue is empty.'}</p>}
     </section>}
     {clip && <ClipEditor key={clip.id} clip={clip} avatarId={data.avatar_id} video={video} jobs={jobs} sourceReady={sourceReady}
       mediaUrl={mediaUrl} mediaSegment={clipPreview} needsPreview={needsPreview} previewJob={previewJob} failedPreview={failedPreview}
+      ref={editorRef} reviewBusy={busy || reviewing} onClose={() => {
+        setCid('');
+        queueHeading.current?.focus();
+      }}
       onMediaError={mediaError} checkVideoTrack={event => {
         if (!event.currentTarget.videoWidth) mediaError();
       }} api={api} refresh={refresh}/>}

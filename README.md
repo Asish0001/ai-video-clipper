@@ -44,13 +44,15 @@ The app also accepts a compatible local GGUF through the `CLIPPER_TEXT_MODEL` en
 
 1. Use **Upload video**, select an existing source, or read the original in place with **Open local video**. To open in place, select the video in Finder, press Option–Command–C, and choose **Paste path** in Clipper.
 2. Choose **Best moments**, **Funny reactions**, or **Gameplay highlights**, then click **Generate clips**. Clipper finds candidate peaks in the audio and optional visible chat, then ranks them using the selected type, Whisper transcripts, motion, and available visual cues. Open **Advanced** to change detection settings or mark the chat region on a still. A purple progress bar appears beneath **Generate clips** immediately. It animates during unmeasured stages and fills as counted drafts or previews finish. **Cancel** and **Retry** appear beside the status when applicable.
-3. **Suggested moments** shows a playable 9:16 preview, source timestamps, an overview, and TikTok post text when a draft is available. Use **Edit details** to save a title or overview change. For ClipFrenzy clips, the card title is also the on-video tweet. New generations keep earlier suggestions.
+3. **Review queue** shows one clip at a time for the selected recording, with a playable 9:16 preview, source timestamps, an overview, and TikTok post text when available. **Keep** saves pending edits and moves the clip to **Saved clips**. **Skip** saves edits and sends the clip to the back of the queue. **Trash** deletes the clip record and preserves the source and existing exports. Queue order and saved clips persist across reloads. New generations append to the queue.
 
 ### Edit a clip
 
 Use **Edit clip** to drag the trim handles or enter exact timestamps. New clips start in **ClipFrenzy**. Upload the shared profile picture from the workspace header, then drag the profile and tweet independently in the editor and save their positions per clip. The charcoal post card includes a decorative Follow pill, engagement counts, time, date, and views. The editor, gallery, TikTok dialog, and MP4 use the same artwork. Turn on an exact transcript quote to include a second line. **Framing** also offers **Full Frame** and **Facecam + Main Video**.
 
-The local model writes a 6–12-word reaction around one detail from the transcript or available visual cues. It reviews its drafts for copied dialogue, recap phrasing, and unsupported claims. Use **Regenerate** beside the on-video tweet to draft a new line for that clip, then **Save edits** to keep it.
+Use **Edit details** on the card to change the gallery title or overview. Use **Edit tweet** on the same card to type a separate on-video tweet and see it over the preview while it plays. **Save tweet** applies it to the clip and future exports. In **Edit clip**, **Regenerate** asks the local model for a short viewer reaction, and **Save edits** applies the draft.
+
+Automatic drafting checks for copies of the title, overview, and opening dialogue. It retries on the specific moment if the first draft fails the checks. A clip with no accepted reaction shows **Needs editing**.
 
 Subtitle timings stay anchored to the source as you change the trim. In ClipFrenzy, spoken subtitles sit in the center of the black space below the footage and are slightly larger than the tweet text. Correct subtitles, pick a style, and use **Show subtitles** to control their visibility in the preview and MP4. **Download SRT** uses the saved trim and caption track. Click **Save edits** to apply your changes. The editor automatically creates a playable excerpt if the saved preview is unavailable or the browser cannot decode the source. Use **Rebuild preview** to retry.
 
@@ -121,6 +123,7 @@ See `VERIFICATION.md` for what was actually checked and remaining blockers. From
 
 ## Limitations and troubleshooting
 
+- **Open issue — missing on-video tweets.** The tweet still does not reliably appear in freshly generated clips. A fresh run with scripted model responses verified the retry and rendering in the browser preview and 1080 × 1920 MP4. The real local model's drafts for the airport excerpt failed the quality checks, leaving the tweet blank. Follow-up should check real-model draft acceptance and trace the accepted text through the saved clip, preview, and export.
 - Start with short sections. Streams of 8–10 hours are unbenchmarked. Analysis reads the duration of the source and temporary samples grow with its length. Uploads also generate a full-length preview.
 - Music, shouting, and scene changes can trigger false positives. Chat detection measures changes in a selected on-screen area. Optional OCR samples frames for readable text. Review the suggested clips for context.
 - Highlight ranking was checked on controlled candidates. Ranking quality on full-length streams remains unbenchmarked.
@@ -132,6 +135,11 @@ See `VERIFICATION.md` for what was actually checked and remaining blockers. From
 - SQLite/permission/disk error: ensure the data directory is writable and disk has room for uploaded source, proxy, temporary samples and exports. This MVP has no disk quota or cleanup UI.
 
 ## Project timeline
+
+### November 30, 2026
+
+- Replaced Suggested moments with a persistent one-clip review queue and a separate Saved clips view. Verified Keep, Skip, Trash, failed-save handling, and reload persistence with three clips in Chrome.
+- Added inline tweet editing on the clip card and kept gallery titles separate. Updated automatic drafting to reject copied descriptions and retry on the moment. Automatic tweet display remains an open issue. The backend suite passed 22 tests with the opt-in Whisper test skipped.
 
 ### November 29, 2026
 

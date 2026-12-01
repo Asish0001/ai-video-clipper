@@ -20,13 +20,13 @@ import uuid
 from contextlib import asynccontextmanager
 
 import numpy as np
-from fastapi import FastAPI, UploadFile, HTTPException
+from fastapi import FastAPI, UploadFile, HTTPException, Query
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 from PIL import Image
 from .context import (DraftInput, TYPE_LABELS, draft_post, draft_video_tweet, grounded_hashtags, judge,
-                      model_ready, summary_post)
+                      model_ready, summary_post, tweet_words)
 from .branding import (BRAND_RENDER_VERSION, HOOK_ORIGIN, MAX_AVATAR_BYTES, PROFILE_ORIGIN,
                        avatar_id, decorative_counts, decorative_metadata, header_png, save_avatar, subtitle_center)
 from .detection import rank, rank_by_type
@@ -102,6 +102,11 @@ def get(table, ident):
 def all_rows(table):
     with connect() as c:
         return [json.loads(r[0]) for r in c.execute(f'SELECT data FROM {table} ORDER BY rowid DESC')]
+
+
+def next_review_position(video_id):
+    return max((clip.get('review_position', 0) for clip in all_rows('clips')
+                if clip['video_id'] == video_id), default=0) + 1
 
 
 def file_identity(info):
@@ -245,9 +250,25 @@ class Captions(BaseModel):
     captions: list[Caption] = Field(max_length=5000)
 
 
-class ClipDetails(BaseModel):
-    title: str = Field(min_length=1, max_length=140, pattern=r'\S')
-    overview: str = Field(max_length=450)
+class ClipDescription(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=140, pattern=r'\S')
+    overview: str | None = Field(default=None, max_length=450)
+
+
+class ClipDetails(ClipDescription):
+    hook: str | None = Field(default=None, max_length=140)
+    only_if_hook_missing: bool = False
+
+
+class ClipEditorSave(EditorEdits):
+    review_status: Literal['kept', 'skipped'] | None = None
+
+
+class ClipReview(BaseModel):
+    decision: Literal['kept', 'skipped']
+    edit: EditorEdits | None = None
+    details: ClipDescription | None = None
+    hook: str | None = Field(default=None, max_length=140)
 
 
 class DraftRequest(BaseModel):
@@ -521,6 +542,12 @@ def suggested_post(captions, note='', jid=None, visual=None, details=None):
             **({'post': post} if post else {})}
 
 
+def generated_clip_label(clip):
+    seconds = int(clip['start'])
+    label = TYPE_LABELS.get(clip.get('clip_type'), 'Suggested clip')
+    return f'{label} at {seconds // 60}:{seconds % 60:02}'
+
+
 def fallback_clip_details(record, visual):
     # Use a short piece of available evidence when local text generation is unavailable.
     cues = [' '.join(c['text'].split()) for c in record['captions'] if c['text'].strip()]
@@ -530,14 +557,11 @@ def fallback_clip_details(record, visual):
     if evidence:
         words = evidence.split()
         excerpt = ' '.join(words[:25]).rstrip('.!?')[:175]
-        title = ' '.join(words[:8]).rstrip('.!?')[:100]
         overview = f'The clip includes {"the line" if cue else "the on-screen text"} “{excerpt}”.'
     else:
-        event = int(record['event'])
-        title = f'{TYPE_LABELS[record["clip_type"]]} at {event // 60}:{event % 60:02}'
         signals = ' and '.join(reason.rstrip('.').lower() for reason in record['reasons'][:2])
         overview = f'The clip centers on a peak where {signals}.'
-    return {'title': title, 'overview': overview}
+    return {'title': generated_clip_label(record), 'overview': overview}
 
 
 def clip_post_metadata(clip):
@@ -569,11 +593,19 @@ def tweet_transcript(captions):
     return '\n'.join(cue['text'].strip() for cue in captions if cue['text'].strip())
 
 
-def generate_video_tweet(transcript, visual, *, note='', previous='', recent=(), jid=None):
+def tweet_descriptions(clip):
+    draft = clip.get('suggested_post') or {}
+    return tuple(dict.fromkeys(text for text in (
+        clip.get('gallery_title'), clip.get('title'), clip.get('overview'), draft.get('title'), draft.get('overview'),
+    ) if text))
+
+
+def generate_video_tweet(transcript, visual, *, note='', previous='', recent=(), descriptions=(), jid=None):
     with POST_DRAFT_LOCK:
         if jid:
             check(jid)
-        return draft_video_tweet(ROOT, run, transcript, visual=visual, note=note, previous=previous, recent=recent, jid=jid)
+        return draft_video_tweet(ROOT, run, transcript, visual=visual, note=note, previous=previous, recent=recent,
+                                 descriptions=descriptions, jid=jid)
 
 
 def branded_editor(hook, captions):
@@ -700,12 +732,18 @@ def process(j):
             draft = suggested_post(captions, jid=jid, visual=visual, details=details)
             record['suggested_post'] = draft
             record['visual_context'] = visual
+            record['gallery_title'] = record['title']
             record.update({key: draft[key] for key in ('title', 'overview') if draft.get(key)})
+            transcript = tweet_transcript(captions)
+            title = ' '.join(tweet_words(draft.get('title', '')))
+            if title and f' {title} ' not in f" {' '.join(tweet_words(transcript))} ":
+                record['gallery_title'] = draft['title']
             hook = ''
             if can_draft:
                 recent = [record['editor']['hook'] for record in records if record['editor']['hook']]
                 try:
-                    hook = generate_video_tweet(tweet_transcript(captions), visual, recent=recent[-4:], jid=jid) or ''
+                    hook = generate_video_tweet(transcript, visual, recent=recent,
+                                               descriptions=tweet_descriptions(record), jid=jid) or ''
                 except InterruptedError:
                     raise
                 except (RuntimeError, OSError, ValueError) as error:
@@ -726,6 +764,8 @@ def process(j):
             current = get('jobs', jid)
             current.update(state='completed', progress=1, step=None, updated=time.time(),
                            result_count=len(records), warning=warning)
+            for position, record in enumerate(records, next_review_position(v['id'])):
+                record['review_position'] = position
             with connect() as db:
                 db.executemany('INSERT INTO clips VALUES (?,?)',
                                ((record['id'], json.dumps(record)) for record in reversed(records)))
@@ -758,7 +798,7 @@ def process(j):
                 current.update(source_captions=absolute, transcribed=True,
                                captions=clip_captions(absolute, current['start'], current['end']),
                                revision=current['revision'] + 1)
-                put('clips', current)
+                update_clip_record(current)
         finally:
             wav.unlink(missing_ok=True)
             transcript.unlink(missing_ok=True)
@@ -890,6 +930,14 @@ async def local_only(request, call_next):
 def health():
     return dict(ok=True,ffmpeg=bool(shutil.which('ffmpeg')),ffprobe=bool(shutil.which('ffprobe')))
 
+
+def workspace_clip(clip):
+    result = {'review_status': 'unreviewed', **clip}
+    if title := saved_clip_title(clip):
+        result['title'] = title
+    return result
+
+
 @app.get('/api/workspace')
 def workspace():
     videos = []
@@ -905,10 +953,7 @@ def workspace():
         if video.get('width') and video.get('height'):
             video['clipfrenzy_subtitle_center'] = subtitle_center(video)
         videos.append({k: v for k, v in video.items() if k not in ('path', 'preview', 'source_identity')})
-    clips = all_rows('clips')
-    for clip in clips:
-        if title := saved_clip_title(clip):
-            clip['title'] = title
+    clips = [workspace_clip(clip) for clip in all_rows('clips')]
     return dict(avatar_id=avatar_id(ROOT),videos=videos,clips=clips,jobs=all_rows('jobs'),exports=[{k:v for k,v in row.items() if k!='path'} for row in all_rows('exports')])
 
 @app.put('/api/branding/clipfrenzy/avatar')
@@ -1057,6 +1102,17 @@ def card_media(ident: str, asset: Literal['poster.jpg', 'preview.mp4']):
     return FileResponse(path, media_type=media_type, headers={'Cache-Control': 'no-cache'})
 
 
+@app.get('/api/clips/{ident}/tweet-preview')
+def tweet_preview(ident: str, hook: str = Query(max_length=140)):
+    clip = get('clips', ident)
+    editor = clip.get('editor') or {}
+    if editor.get('layout') != 'clipfrenzy':
+        raise HTTPException(422, 'Choose ClipFrenzy to preview an on-video tweet.')
+    brand = clipfrenzy_text({**editor, 'hook': hook}, clip)
+    return Response(header_png(ROOT, brand, 360), media_type='image/png',
+                    headers={'Cache-Control': 'no-store'})
+
+
 @app.post('/api/clips/{ident}/suggested-post')
 def get_suggested_post(ident: str, data: DraftRequest | None = None):
     data = data or DraftRequest()
@@ -1073,6 +1129,8 @@ def get_suggested_post(ident: str, data: DraftRequest | None = None):
             return cached
     note = data.note.strip() if data.note is not None else editor.get('note', '')
     details = {field: clip.get(field) or cached.get(field) or '' for field in ('title', 'overview')}
+    if title := clip.get('gallery_title'):
+        details['title'] = title
     draft = suggested_post(clip['captions'], note, visual=clip.get('visual_context'), details=details)
     if draft['status'] != 'ready' and post:
         draft['post'] = post
@@ -1142,10 +1200,14 @@ def analyze(ident:str,settings:Settings):
 
 @app.post('/api/videos/{ident}/clips')
 def manual(ident:str,b:Bounds):
-    v=source_video(ident)
-    if not v.get('ready'): raise HTTPException(409,'Video is not ready')
-    bounds(v,b)
-    return put('clips',dict(id=uuid.uuid4().hex,video_id=ident,start=b.start,end=b.end,event=None,score=None,reasons=['Manual clip'],captions=[],revision=0,created=time.time(),editor=EditorSettings(layout='clipfrenzy').model_dump()))
+    with JOB_LOCK:
+        v = source_video(ident)
+        if not v.get('ready'): raise HTTPException(409,'Video is not ready')
+        bounds(v, b)
+        return put('clips', dict(id=uuid.uuid4().hex, video_id=ident, start=b.start, end=b.end,
+                                 event=None, score=None, reasons=['Manual clip'], captions=[], revision=0,
+                                 created=time.time(), editor=EditorSettings(layout='clipfrenzy').model_dump(),
+                                 review_position=next_review_position(ident)))
 
 @app.delete('/api/clips/{ident}')
 def delete_clip(ident:str):
@@ -1169,7 +1231,7 @@ def trim(ident:str,b:Bounds):
             clip.pop('suggested_post', None)
             clip.update(start=b.start, end=b.end, source_captions=track,
                         captions=clip_captions(track, b.start, b.end), revision=clip['revision'] + 1)
-        return put('clips', clip)
+        return update_clip_record(clip)
 
 
 def validate_captions(track, duration):
@@ -1192,10 +1254,10 @@ def captions(ident:str,data:Captions):
         clip.update(captions=result, revision=clip['revision'] + 1,
                     source_captions=[dict(c, start=c['start'] + start, end=c['end'] + start)
                                      for c in result])
-        return put('clips', clip)
+        return update_clip_record(clip)
 
 
-def save_editor(clip, video, edit):
+def apply_editor_edits(clip, video, edit):
     bounds(video, edit)
     track = source_captions(clip)
     if edit.source_captions is not None:
@@ -1210,19 +1272,41 @@ def save_editor(clip, video, edit):
     clip.update(start=edit.start, end=edit.end, editor=edit.editor.model_dump(),
                 source_captions=track, captions=captions,
                 revision=clip['revision'] + 1)
-    return put('clips', clip)
+
+
+def apply_clip_description(clip, details):
+    if details.title is not None:
+        clip['gallery_title'] = details.title.strip()
+    if details.overview is not None:
+        clip['overview'] = details.overview.strip()
+
+
+def apply_clip_hook(clip, hook):
+    editor = clip.get('editor') or {}
+    if editor.get('layout') != 'clipfrenzy':
+        raise HTTPException(422, 'Choose ClipFrenzy to save an on-video hook.')
+    hook = hook.strip()
+    if hook != editor.get('hook', ''):
+        clip['editor'] = {**editor, 'hook': hook}
+        clip['revision'] += 1
+
+
+def apply_review_decision(clip, decision):
+    clip['review_status'] = decision
+    if decision == 'skipped':
+        clip['review_position'] = next_review_position(clip['video_id'])
 
 
 @app.put('/api/clips/{ident}/details')
 def edit_clip_details(ident: str, details: ClipDetails):
     with JOB_LOCK:
         clip = get('clips', ident)
-        title = details.title.strip()
         editor = clip.get('editor') or {}
-        if editor.get('layout') == 'clipfrenzy' and title != saved_clip_title(clip):
-            clip['editor'] = {**editor, 'hook': title}
-            clip['revision'] += 1
-        clip.update(title=title, overview=details.overview.strip())
+        if details.only_if_hook_missing and editor.get('hook', '').strip():
+            raise HTTPException(409, 'This clip already has a saved hook.')
+        apply_clip_description(clip, details)
+        if details.hook is not None:
+            apply_clip_hook(clip, details.hook)
         return update_clip_record(clip)
 
 
@@ -1236,10 +1320,29 @@ def save_post_text(ident: str, post: PostText):
 
 
 @app.put('/api/clips/{ident}/editor')
-def edit_clip(ident: str, edit: EditorEdits):
+def edit_clip(ident: str, edit: ClipEditorSave):
     with JOB_LOCK:
         clip = get('clips', ident)
-        return save_editor(clip, get('videos', clip['video_id']), edit)
+        apply_editor_edits(clip, get('videos', clip['video_id']), edit)
+        if edit.review_status is not None:
+            apply_review_decision(clip, edit.review_status)
+        return update_clip_record(clip)
+
+
+@app.put('/api/clips/{ident}/review')
+def review_clip(ident: str, review: ClipReview):
+    with JOB_LOCK:
+        clip = get('clips', ident)
+        if clip.get('review_status') == 'kept':
+            raise HTTPException(409, 'This clip is already in Saved clips.')
+        if review.edit is not None:
+            apply_editor_edits(clip, get('videos', clip['video_id']), review.edit)
+        if review.details is not None:
+            apply_clip_description(clip, review.details)
+        if review.hook is not None:
+            apply_clip_hook(clip, review.hook)
+        apply_review_decision(clip, review.decision)
+        return workspace_clip(update_clip_record(clip))
 
 
 @app.post('/api/clips/{ident}/video-tweet')
@@ -1273,12 +1376,13 @@ def regenerate_video_tweet(ident: str, edit: EditorEdits):
         recent = [(item.get('editor') or {}).get('hook', '') for item in all_rows('clips')
                   if item['video_id'] == clip['video_id'] and item['id'] != ident]
         tweet = generate_video_tweet(transcript, visual, note=edit.editor.note, previous=edit.editor.hook,
-                                     recent=[line for line in recent if 6 <= len(line.split()) <= 12][:4])
+                                     recent=[line for line in recent if line.strip()],
+                                     descriptions=tweet_descriptions(clip))
     except (RuntimeError, OSError, ValueError) as error:
         log.warning('On-video tweet draft failed: %s', error)
         raise HTTPException(503, 'Couldn’t write an on-video tweet. Try regenerating.') from error
     if not tweet:
-        raise HTTPException(422, 'Couldn’t find an original angle. Add a short What happened? note and try again.')
+        raise HTTPException(422, 'Write the hook yourself or add a short What happened? note and try again.')
     return {'tweet': tweet}
 
 
@@ -1392,7 +1496,8 @@ def export(ident: str, options: ExportOptions, tiktok: bool = False):
         if editor and editor['layout'] == 'split' and not (editor['facecam'] and editor['main']):
             raise HTTPException(422, 'Select both the facecam and main video regions before exporting.')
         if options.edit:
-            clip = save_editor(clip, source_video(clip['video_id']), options.edit)
+            apply_editor_edits(clip, source_video(clip['video_id']), options.edit)
+            update_clip_record(clip)
         revision = video.get('media_revision')
         if revision:
             render['media_revision'] = revision
@@ -1416,9 +1521,15 @@ def cancel(ident:str):
         return j
 
 def saved_clip_title(clip):
+    if title := clip.get('gallery_title'):
+        return title
     editor = clip.get('editor') or {}
-    tweet = editor.get('hook', '').strip() if editor.get('layout') == 'clipfrenzy' else ''
-    return tweet or clip.get('title') or (clip.get('suggested_post') or {}).get('title')
+    if editor.get('layout') == 'clipfrenzy':
+        if hook := editor.get('hook', '').strip():
+            return hook
+        if clip.get('job_id'):
+            return generated_clip_label(clip)
+    return clip.get('title') or (clip.get('suggested_post') or {}).get('title')
 
 
 @app.get('/api/exports/{ident}/download')

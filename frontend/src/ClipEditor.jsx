@@ -1,4 +1,4 @@
-import React, {useEffect, useRef, useState} from 'react';
+import React, {useEffect, useImperativeHandle, useRef, useState} from 'react';
 import {formatPostText} from './postText.js';
 
 const defaults = {
@@ -225,7 +225,7 @@ function Timeline({start, end, position, range, updateTrim, seek}) {
 
 export default function ClipEditor({
   clip, avatarId, video, jobs, sourceReady, mediaUrl, mediaSegment, needsPreview, previewJob, failedPreview,
-  onMediaError, checkVideoTrack, api, refresh,
+  ref, reviewBusy, onClose, onMediaError, checkVideoTrack, api, refresh,
 }) {
   const [settings, setSettings] = useState(() => ({...defaults, ...clip.editor}));
   const savedTweet = clip.editor?.hook ?? '';
@@ -254,6 +254,7 @@ export default function ClipEditor({
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const editorHeading = useRef(null);
   const [initialTrim] = useState(() => ({start: clip.start, end: clip.end}));
   const editor = useRef(null);
   const videoRef = useRef(null);
@@ -311,7 +312,10 @@ export default function ClipEditor({
     return () => {active = false;};
   }, [sourceReady, needsPreview, hasFullPreview, previewJob?.id, video.id, video.media_revision, trim.start, trim.end, failedPreview]);
 
-  useEffect(() => {editor.current.scrollIntoView({block: 'start'});}, []);
+  useEffect(() => {
+    editor.current.scrollIntoView({block: 'start'});
+    editorHeading.current.focus({preventScroll: true});
+  }, []);
 
   useEffect(() => {
     if (!sourceReady || !video.audio) return;
@@ -466,6 +470,30 @@ export default function ClipEditor({
       source_captions: captionEdits};
   }
 
+  function saveEdits(afterSave) {
+    return run(() => api(base + '/editor', payload(), 'PUT'), () => {
+      setCaptionEdits(current => current === captionEdits ? null : current);
+      setPostEdits(current => current === postEdits ? null : current);
+      afterSave();
+    });
+  }
+
+  function pendingEdits() {
+    const settingsChanged = Object.keys(defaults).some(key =>
+      JSON.stringify(settings[key]) !== JSON.stringify(clip.editor?.[key] ?? defaults[key]));
+    if (settingsChanged || captionEdits || postEdits || trim.start !== clip.start || trim.end !== clip.end) {
+      return payload();
+    }
+    return null;
+  }
+
+  useImperativeHandle(ref, () => ({
+    pendingEdits() {
+      if (busy) throw Error('Wait for the editor to finish saving.');
+      return pendingEdits();
+    },
+  }));
+
   function updateSetting(key, value) {
     setSettings(previous => ({...previous, [key]: value}));
   }
@@ -505,20 +533,20 @@ export default function ClipEditor({
 
   return <section id="clip-editor" className="panel portrait-editor" aria-label="Clip editor" ref={editor}>
     <div className="panelhead editor-heading">
-      <div><h2>Clip editor</h2><p>{stamp(trim.start)} – {stamp(trim.end)}</p></div>
-      <button disabled={busy} onClick={() => run(() => api(base + '/editor', payload(), 'PUT'), () => {
-        setCaptionEdits(current => current === captionEdits ? null : current);
-        setPostEdits(current => current === postEdits ? null : current);
-        setNotice('Edits saved.');
-      })}>Save edits</button>
+      <div><h2 ref={editorHeading} tabIndex={-1}>Clip editor</h2><p>{stamp(trim.start)} – {stamp(trim.end)}</p></div>
+      <div className="editor-buttons">
+        <button disabled={busy || reviewBusy} onClick={() => saveEdits(() => setNotice('Edits saved.'))}>Save edits</button>
+        <button disabled={busy || reviewBusy}
+          onClick={() => pendingEdits() ? saveEdits(onClose) : onClose()}>Close editor</button>
+      </div>
     </div>
     {error && <p className="error-text" role="alert">{error}</p>}
     {notice && <p className="editor-notice" role="status">{notice}</p>}
     {editorExport?.state === 'failed' && <p className="error-text" role="alert">MP4 export failed. Try again.</p>}
     {needsPreview && latestPreview?.state === 'failed' && <p className="error-text" role="alert">Clip preview preparation failed. Try again.</p>}
-    <div className="editor-grid">
+    <fieldset className="editor-grid" disabled={reviewBusy}>
       <div className="editor-media">
-        <div className="portrait-stage">
+        <div className={'portrait-stage' + (branded ? ' with-tweet-editor' : '')}>
           <div className={'portrait-preview' + (branded ? ' clipfrenzy-preview' : '')}>
             {mediaUrl && <video ref={videoRef} key={mediaUrl} src={mediaUrl} preload="auto" playsInline
               className={'editor-video-source' + (settings.layout === 'split' ? ' split-source' : '')}
@@ -552,20 +580,35 @@ export default function ClipEditor({
             {canPlay && subtitle && <div className={'portrait-subtitle ' + settings.subtitle_style}
               style={branded ? {top: video.clipfrenzy_subtitle_center * 100 / brandHeight + '%'} : undefined}>{subtitle}</div>}
           </div>
-          <div className="portrait-actions">
-            <button className="primary" disabled={!sourceReady || busy || !splitReady}
-              onClick={() => run(() => api(base + '/export', {edit: payload()}), () => {
-                setCaptionEdits(current => current === captionEdits ? null : current);
-                setPostEdits(current => current === postEdits ? null : current);
-                setNotice('Export queued. Download it from Export history when it finishes.');
-              })}>Export MP4</button>
-            <span>9:16 · 1080 × 1920</span>
-            <button disabled={!canPlay} onClick={togglePlay}>{playing ? 'Pause' : 'Play'}</button>
-            {needsPreview && !hasFullPreview && sourceReady && <button disabled={busy || Boolean(previewJob)}
-              onClick={() => run(() => api('/videos/' + video.id + '/clip-preview',
-                {...trim, full_selection: true, failed_preview_id: failedPreview || null}))}>
-              {previewJob ? 'Preparing preview…' : 'Rebuild preview'}
-            </button>}
+          <div className="portrait-sidebar">
+            {branded && <div className="tweet-editor">
+              <label>On-video tweet
+                <textarea rows={3} maxLength={140} value={settings.hook}
+                  aria-describedby="tweet-preview-hint" onChange={event => updateSetting('hook', event.target.value)}/>
+              </label>
+              <p className="hint" id="tweet-preview-hint">The video preview updates as you type.</p>
+              <div className="editor-buttons">
+                <button aria-label="Regenerate on-video tweet" disabled={tweetPending || busy}
+                  onClick={regenerateTweet}>Regenerate</button>
+                {tweetPending && <span className="hint" role="status">Writing the tweet locally…</span>}
+              </div>
+              {tweetError && <p className="error-text" role="alert">{tweetError}</p>}
+            </div>}
+            <div className="portrait-actions">
+              <button className="primary" disabled={!sourceReady || busy || !splitReady}
+                onClick={() => run(() => api(base + '/export', {edit: payload()}), () => {
+                  setCaptionEdits(current => current === captionEdits ? null : current);
+                  setPostEdits(current => current === postEdits ? null : current);
+                  setNotice('Export queued. Download it from Export history when it finishes.');
+                })}>Export MP4</button>
+              <span>9:16 · 1080 × 1920</span>
+              <button disabled={!canPlay} onClick={togglePlay}>{playing ? 'Pause' : 'Play'}</button>
+              {needsPreview && !hasFullPreview && sourceReady && <button disabled={busy || Boolean(previewJob)}
+                onClick={() => run(() => api('/videos/' + video.id + '/clip-preview',
+                  {...trim, full_selection: true, failed_preview_id: failedPreview || null}))}>
+                {previewJob ? 'Preparing preview…' : 'Rebuild preview'}
+              </button>}
+            </div>
           </div>
         </div>
         <Timeline {...trim} position={Math.max(range.start, Math.min(range.end, position))} range={range}
@@ -598,16 +641,6 @@ export default function ClipEditor({
         {branded && <div className="editor-section clipfrenzy-fields">
           <h3>ClipFrenzy</h3>
           <p className="hint">Drag the profile and tweet in the preview. Save edits to keep your changes.</p>
-          <label>On-video tweet and title
-            <textarea rows={2} maxLength={140} value={settings.hook}
-              onChange={event => updateSetting('hook', event.target.value)}/>
-          </label>
-          <div className="editor-buttons">
-            <button aria-label="Regenerate on-video tweet" disabled={tweetPending || busy}
-              onClick={regenerateTweet}>Regenerate</button>
-            {tweetPending && <span className="hint" role="status">Writing the tweet locally…</span>}
-          </div>
-          {tweetError && <p className="error-text" role="alert">{tweetError}</p>}
           <label>Exact transcript quote
             <select value={settings.quote} onChange={event => {
               const quote = event.target.value;
@@ -695,6 +728,6 @@ export default function ClipEditor({
           </div>
         </div>
       </div>
-    </div>
+    </fieldset>
   </section>;
 }

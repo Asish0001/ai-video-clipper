@@ -3,7 +3,9 @@ import {formatPostText} from './postText.js';
 
 import PrepareTikTokPost from './PrepareTikTokPost.jsx';
 
-function ClipPlayer({path, ready, onPlay}) {
+const reviewLabels = {unreviewed: 'Unreviewed', kept: 'Kept', skipped: 'Skipped'};
+
+function ClipPlayer({path, ready, onPlay, tweetPreview}) {
   const player = useRef(null);
   const [starting, setStarting] = useState(false);
   const [started, setStarted] = useState(false);
@@ -36,6 +38,7 @@ function ClipPlayer({path, ready, onPlay}) {
       preload="none" playsInline aria-label="Portrait clip preview" controls={started}
       onPlay={event => onPlay(event.currentTarget)}
       onError={() => {setFailed(true); setStarted(false);}}/>
+    {tweetPreview && <img className="result-tweet-preview" src={tweetPreview} alt="" draggable={false}/>}
     {!started && <button type="button" className="result-play" onClick={play} disabled={starting || !ready}>
       {starting ? 'Loading preview…' : <><span aria-hidden="true">▶</span> {failed ? 'Retry preview' : 'Play'}</>}
     </button>}
@@ -44,7 +47,7 @@ function ClipPlayer({path, ready, onPlay}) {
 }
 
 export default function SuggestedClip({
-  clip, sourceRevision, avatarId, label, index, formatTime, selected, sourceReady, busy, api, refresh, onEdit, onDelete, onPlay, onPrepare,
+  clip, sourceRevision, avatarId, label, index, formatTime, selected, sourceReady, busy, api, refresh, onEdit, onReview, onDelete, onPlay, onPrepare,
 }) {
   const card = useRef(null);
   const [nearby, setNearby] = useState(false);
@@ -55,19 +58,29 @@ export default function SuggestedClip({
   const [details, setDetails] = useState(null);
   const [savingDetails, setSavingDetails] = useState(false);
   const [detailsError, setDetailsError] = useState('');
+  const [tweetDraft, setTweetDraft] = useState(null);
+  const [savingTweet, setSavingTweet] = useState(false);
+  const [tweetError, setTweetError] = useState('');
   const [preparingPost, setPreparingPost] = useState(false);
   const draft = (draftResponse?.revision === clip.revision ? draftResponse.result : null) ?? clip.suggested_post;
   const branded = clip.editor?.layout === 'clipfrenzy';
+  const hook = clip.editor?.hook?.trim();
+  const needsHook = branded && !hook;
+  const editingTweet = tweetDraft !== null;
+  const emptyTweet = editingTweet && !tweetDraft.trim();
   const manualPost = clip.editor?.post;
   const post = manualPost ?? draft?.post ?? clip.suggested_post?.post;
   const postText = formatPostText(post);
   const complete = Boolean(post?.description?.trim() && post?.hashtags?.trim());
   const needsBackfill = !manualPost && !complete && !draft?.version && draftResponse?.revision !== clip.revision;
   const draftStatus = manualPost ? 'ready' : draft?.status ?? 'needs_note';
-  const title = clip.title || draft?.title || (clip.score === null ? 'Manual clip' : label || 'Suggested clip') + ' ' + (index + 1);
+  const title = clip.title || (!branded && draft?.title) ||
+    (clip.score === null ? 'Manual clip' : label || 'Suggested clip') + ' ' + (index + 1);
   const overview = clip.overview ?? draft?.overview ?? '';
   const mediaVersion = [clip.revision, sourceRevision, clip.editor?.layout === 'clipfrenzy' ? avatarId : null].join(':');
   const mediaPath = asset => `/api/clips/${clip.id}/card-media/${asset}?v=${encodeURIComponent(mediaVersion)}`;
+  const tweetPreview = editingTweet ? `/api/clips/${clip.id}/tweet-preview?` +
+    new URLSearchParams({hook: tweetDraft, v: mediaVersion}) : undefined;
 
   useEffect(() => {
     if (!('IntersectionObserver' in window)) {
@@ -142,40 +155,88 @@ export default function SuggestedClip({
     }
   }
 
+  async function submitReview(decision) {
+    if (await onReview(decision, details, tweetDraft)) {
+      setDetails(null);
+      setTweetDraft(null);
+    }
+  }
+
+  async function saveTweet(event) {
+    event.preventDefault();
+    if (emptyTweet) return;
+    setSavingTweet(true);
+    setTweetError('');
+    try {
+      await api('/clips/' + clip.id + '/details', {hook: tweetDraft}, 'PUT');
+      await refresh();
+      setTweetDraft(null);
+    } catch (error) {
+      setTweetError(error.message);
+    } finally {
+      setSavingTweet(false);
+    }
+  }
+
   const duration = clip.end - clip.start;
   const durationLabel = duration >= 60 ? formatTime(duration) : Number(duration.toFixed(1)) + ' s';
   return <article ref={card} className={'result-card' + (selected ? ' result-selected' : '')}
     aria-labelledby={'title-' + clip.id}>
-    {sourceReady ? <ClipPlayer key={mediaVersion} path={mediaPath} ready={nearby} onPlay={onPlay}/> :
-      <div className="result-player result-unavailable">Source unavailable</div>}
+    <div className="result-preview">
+      {sourceReady ? <ClipPlayer key={mediaVersion} path={mediaPath} ready={nearby}
+        onPlay={onPlay} tweetPreview={tweetPreview}/> :
+        <div className="result-player result-unavailable">Source unavailable</div>}
+      <div className="review-actions" role="group" aria-label="Clip review">
+        {onReview && <>
+          <button type="button" className="primary" disabled={busy || savingDetails || savingTweet || emptyTweet}
+            onClick={() => submitReview('kept')}>Keep</button>
+          <button type="button" disabled={busy || savingDetails || savingTweet || emptyTweet}
+            onClick={() => submitReview('skipped')}>Skip</button>
+        </>}
+        <button type="button" className="review-trash" disabled={busy || savingDetails || savingTweet} onClick={onDelete}>Trash</button>
+      </div>
+    </div>
     <div className="result-details">
       {label && <span className="result-type">{label}</span>}
       <div className="result-heading">
         <h3 id={'title-' + clip.id}>{title}</h3>
-        {!details && <button type="button" className="result-details-button" onClick={() => {
+        {!details && <button type="button" className="result-details-button" disabled={busy} onClick={() => {
           setDetailsError('');
-          setDetails({title, overview});
+          setDetails({title: needsHook && !clip.gallery_title ? '' : title, overview});
         }}>Edit details</button>}
       </div>
       <dl className="result-meta">
         <div><dt>Source</dt><dd>{formatTime(clip.start)} – {formatTime(clip.end)}</dd></div>
         <div><dt>Duration</dt><dd>{durationLabel}</dd></div>
+        <div><dt>Review</dt><dd>{reviewLabels[clip.review_status]}</dd></div>
+        {needsHook && <div><dt>Hook</dt><dd>Needs editing</dd></div>}
       </dl>
       {details ? <form className="result-detail-form" onSubmit={saveDetails}>
-        <label>{branded ? 'Clip title and on-video tweet' : 'Clip title'}
-          <input required maxLength={branded ? 140 : 100} value={details.title}
+        <label>Gallery title
+          <input required maxLength={140} value={details.title} disabled={busy}
           onChange={event => setDetails({...details, title: event.target.value})}/></label>
-        <label>Clip overview<textarea maxLength={450} value={details.overview}
+        <label>Clip overview<textarea maxLength={450} value={details.overview} disabled={busy}
           onChange={event => setDetails({...details, overview: event.target.value})}/></label>
         <div className="result-actions">
-          <button className="primary" disabled={savingDetails || !details.title.trim()}>Save details</button>
-          <button type="button" disabled={savingDetails} onClick={() => setDetails(null)}>Cancel</button>
+          <button className="primary" disabled={busy || savingDetails || !details.title.trim()}>Save details</button>
+          <button type="button" disabled={busy || savingDetails} onClick={() => setDetails(null)}>Cancel</button>
         </div>
         {detailsError && <p role="alert" className="error-text">{detailsError}</p>}
       </form> : <div className="result-overview">
         <h4>Clip overview</h4>
         <p>{overview || 'Add an overview in Edit details.'}</p>
       </div>}
+      {editingTweet && <form className="result-tweet-form" onSubmit={saveTweet}>
+        <label>On-video tweet
+          <textarea autoFocus required rows={2} maxLength={140} value={tweetDraft} disabled={busy || savingTweet}
+            onChange={event => setTweetDraft(event.target.value)}/>
+        </label>
+        <div className="result-actions">
+          <button type="submit" className="primary" disabled={busy || savingTweet || emptyTweet}>Save tweet</button>
+          <button type="button" disabled={busy || savingTweet} onClick={() => setTweetDraft(null)}>Cancel tweet</button>
+        </div>
+        {tweetError && <p role="alert" className="error-text">{tweetError}</p>}
+      </form>}
       <div className="result-post">
         <h4>TikTok post text</h4>
         {postText ? <pre className="result-post-text">{postText}</pre> :
@@ -183,13 +244,16 @@ export default function SuggestedClip({
             draftStatus === 'failed' ? 'The draft could not be generated.' : 'Add context in Prepare TikTok post.'}</p>}
         <div className="result-actions">
           <button type="button" className="result-copy" disabled={!postText} onClick={copyPost}>Copy post text</button>
-          <button type="button" onClick={onEdit}>Edit clip</button>
-          <button type="button" className="primary" onClick={openPost}
+          <button type="button" disabled={busy || editingTweet} onClick={onEdit}>Edit clip</button>
+          {branded && !editingTweet && <button type="button" disabled={busy || selected} onClick={() => {
+            setTweetError('');
+            setTweetDraft(hook || '');
+          }}>Edit tweet</button>}
+          <button type="button" className="primary" disabled={busy || editingTweet} onClick={openPost}
             aria-busy={draftPending}>Prepare TikTok post</button>
           {copyState && <span role="status" className="result-copy-status">{copyState}</span>}
         </div>
       </div>
-      <button type="button" className="result-delete" disabled={busy} onClick={onDelete} aria-label={'Delete ' + title}>Delete</button>
     </div>
     {preparingPost && <PrepareTikTokPost clipId={clip.id} mediaRevision={mediaVersion} title={title} postText={postText}
       sourceReady={sourceReady} api={api} refresh={refresh}
