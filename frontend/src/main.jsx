@@ -2,10 +2,11 @@ import React, {useEffect, useRef, useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import ClipEditor from './ClipEditor.jsx';
 import SuggestedClip from './SuggestedClip.jsx';
+import TweetToneSelect from './TweetToneSelect.jsx';
 import './style.css';
 
 const initial = {
-  clip_type: 'best', count: 5, min_length: 15, max_length: 45,
+  clip_type: 'best', tweet_tone: 'witty', count: 5, min_length: 15, max_length: 45,
   before: 10, after: 20, sensitivity: .6, audio_weight: .6, chat_weight: .4, region: null,
 };
 const types = {
@@ -107,8 +108,8 @@ function generationMessage(job, readyCount, step) {
   if (job.state === 'failed') return 'Couldn’t generate clips.';
   if (job.state === 'cancelled') return 'Generation cancelled.';
   if (job.state === 'queued') return 'Waiting to start…';
-  if (job.state === 'preparing previews' || job.state === 'writing TikTok post drafts') {
-    const phase = job.state === 'preparing previews' ? 'Preparing previews' : 'Writing TikTok drafts';
+  if (job.state === 'writing clip tweets') {
+    const phase = 'Writing clip tweets';
     return step ? `${phase} · ${step.current} of ${step.total}` : phase + '…';
   }
   return 'Finding highlights…';
@@ -397,6 +398,10 @@ function App() {
             </label>)}
         </div>
       </fieldset>
+      <div className="settings">
+        <TweetToneSelect value={settings.tweet_tone} onChange={tone => set('tweet_tone', tone)}
+          disabled={generating || Boolean(submitting)}/>
+      </div>
       <button className="primary generate-button" disabled={!sourceReady || busy || generating || submitting}
         onClick={() => generate(settings)}>Generate clips</button>
       {(analysis || starting || requestFailed) && <div className="generation-feedback">

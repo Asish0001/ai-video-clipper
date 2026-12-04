@@ -5,7 +5,7 @@ const studio = 'https://www.tiktok.com/tiktokstudio/upload';
 const inboxGuide = 'https://developers.tiktok.com/docs/en/content-posting-api-get-started-upload-content';
 
 export default function PrepareTikTokPost({
-  clipId, mediaRevision, title, postText, preview, sourceReady, api, refresh, onClose,
+  clipId, mediaRevision, title, postText, preview, sourceReady, needsHook, api, refresh, onClose,
   draftStatus, draftPending, onDraft,
 }) {
   const dialog = useRef(null);
@@ -24,7 +24,7 @@ export default function PrepareTikTokPost({
   const [error, setError] = useState('');
   const formattedCaption = formatPostText(parsePostText(caption));
   const mediaStatus = exportStatus?.revision === mediaRevision ? exportStatus : null;
-  const exportId = mediaStatus?.export_id;
+  const exportId = needsHook ? null : mediaStatus?.export_id;
   const exporting = requestingExport || ['queued', 'exporting'].includes(mediaStatus?.state);
   const base = '/clips/' + clipId;
 
@@ -169,9 +169,10 @@ export default function PrepareTikTokPost({
             <a className="button" href={'/api/exports/' + exportId + '/download'}>Download MP4</a>
             <button type="button" disabled={!formattedCaption} onClick={copyCaption}>Copy caption &amp; hashtags</button>
             <a className="button" href={studio} target="_blank" rel="noopener noreferrer">Open TikTok Studio</a>
-          </div> : <button type="button" className="primary" disabled={!sourceReady || exporting} onClick={prepareMp4}>
+          </div> : <button type="button" className="primary" disabled={!sourceReady || exporting || needsHook} onClick={prepareMp4}>
             {exporting ? 'Preparing MP4…' : 'Prepare MP4'}
           </button>}
+          {needsHook && <p className="hint">Add an on-video tweet in the clip editor before preparing this MP4.</p>}
           <p className="hint">
             Inbox upload requires a TikTok developer app with Content Posting API approval for <code>video.upload</code>
             {' '}and authorization from the TikTok account. <a href={inboxGuide} target="_blank" rel="noopener noreferrer">Inbox requirements</a>

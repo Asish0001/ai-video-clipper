@@ -1,4 +1,6 @@
+import fcntl
 import hashlib
+from dataclasses import dataclass
 from datetime import date
 import json
 import logging
@@ -25,8 +27,9 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 from PIL import Image
-from .context import (DraftInput, TYPE_LABELS, draft_post, draft_video_tweet, grounded_hashtags, judge,
-                      model_ready, summary_post, tweet_words)
+from .context import (DraftInput, SharedTweet, TYPE_LABELS, TweetTone, describe_clip, draft_post, draft_video_tweet,
+                      fallback_video_tweet, grounded_hashtags, judge, model_ready, shared_tweet, summary_post,
+                      tweet_anchors, tweet_words)
 from .branding import (BRAND_RENDER_VERSION, HOOK_ORIGIN, MAX_AVATAR_BYTES, PROFILE_ORIGIN,
                        avatar_id, decorative_counts, decorative_metadata, header_png, save_avatar, subtitle_center)
 from .detection import rank, rank_by_type
@@ -38,8 +41,6 @@ from .editor import (
 logging.basicConfig(level=logging.INFO)
 log = logging.getLogger('clipper')
 ROOT = Path(os.environ.get('CLIPPER_DATA', Path(__file__).resolve().parents[1]/'data')).resolve()
-for name in ['sources','cache','temp','exports']:
-    (ROOT/name).mkdir(parents=True,exist_ok=True)
 DB = ROOT/'clipper.sqlite3'
 TASKS = queue.Queue()
 STOP = threading.Event()
@@ -49,6 +50,14 @@ POST_DRAFT_LOCK = threading.Lock()
 TERMINAL = ('completed','failed','cancelled')
 CLIP_PREVIEW_SECONDS = 30
 POST_DRAFT_VERSION = 2
+TWEET_DEADLINE_SECONDS = 75
+SHARED_TWEET = 'shared_tweet'
+MISSING_TWEET = 'Add an on-video tweet before exporting in ClipFrenzy. Write one or add a scene note in the clip editor and regenerate.'
+TWEET_NEEDS_CONTEXT = 'The clip overview, dialogue, and scene note don’t identify a specific action or reaction.'
+
+
+class LocalProcessingTimeout(RuntimeError):
+    pass
 
 
 def connect():
@@ -58,6 +67,8 @@ def connect():
 
 
 def init_db():
+    for name in ('sources', 'cache', 'temp', 'exports'):
+        (ROOT / name).mkdir(parents=True, exist_ok=True)
     with connect() as c:
         c.execute('PRAGMA journal_mode=WAL')
         for name in ['videos','clips','jobs','exports']:
@@ -72,6 +83,10 @@ def init_db():
             if any(video.get(key) != value for key, value in paths.items()):
                 video.update(paths)
                 c.execute('UPDATE videos SET data=? WHERE id=?', (json.dumps(video), video['id']))
+        # Run once so a later edit that clears a tweet is preserved on restart.
+        if c.execute('PRAGMA user_version').fetchone()[0] == 0:
+            backfill_clip_tweets(c)
+            c.execute('PRAGMA user_version=1')
     for job in all_rows('jobs'):
         if job['state'] not in TERMINAL:
             job.update(state='failed',error='Interrupted by application restart. Submit the job again.')
@@ -171,12 +186,15 @@ def run(args, jid=None, cwd=None, timeout=None):
         p = subprocess.Popen(args,stdout=subprocess.PIPE,stderr=err,cwd=cwd)
         try:
             while True:
+                remaining = deadline - time.monotonic() if deadline else .2
+                if remaining <= 0:
+                    p.kill()
+                    p.wait()
+                    raise LocalProcessingTimeout("Local processing timed out. Try again.")
                 try:
-                    out,_ = p.communicate(timeout=.2)
+                    out,_ = p.communicate(timeout=min(.2, remaining))
                     break
                 except subprocess.TimeoutExpired:
-                    if deadline and time.monotonic() >= deadline:
-                        raise RuntimeError("Local processing timed out. Try again.")
                     if jid:
                         check(jid)
             if p.returncode:
@@ -221,6 +239,7 @@ def probe(path,jid=None):
 
 class Settings(BaseModel):
     clip_type: Literal['best', 'funny', 'gameplay'] = 'best'
+    tweet_tone: TweetTone = 'witty'
     count: int = Field(default=5,ge=1,le=30)
     min_length: float = Field(default=15,ge=1,le=300)
     max_length: float = Field(default=45,ge=1,le=300)
@@ -274,6 +293,10 @@ class ClipReview(BaseModel):
 class DraftRequest(BaseModel):
     retry: bool = False
     note: str | None = Field(default=None, max_length=500)
+
+
+class TweetDraftRequest(EditorEdits):
+    tone: TweetTone | None = None
 
 
 class ExportOptions(BaseModel):
@@ -600,18 +623,127 @@ def tweet_descriptions(clip):
     ) if text))
 
 
-def generate_video_tweet(transcript, visual, *, note='', previous='', recent=(), descriptions=(), jid=None):
-    with POST_DRAFT_LOCK:
+def saved_overview(clip):
+    cached = clip.get('suggested_post') or {}
+    return clip.get('overview', cached.get('overview')) or ''
+
+
+@dataclass(frozen=True)
+class ClipTweetDraft:
+    post: SharedTweet | None = None
+    legacy_text: str = ''
+    issue: str = ''
+
+    @property
+    def text(self):
+        return self.post.text if self.post else self.legacy_text
+
+    def suggested_post(self, previous_post=None):
+        draft = {'kind': SHARED_TWEET, 'version': POST_DRAFT_VERSION}
+        if self.post:
+            return {**draft, 'status': 'ready', 'post': self.post.model_dump()}
+        draft.update(status='needs_note', tweet_issue=self.issue)
+        if previous_post:
+            draft['post'] = previous_post
+        return draft
+
+
+def generate_video_tweet(transcript, visual, *, note='', previous='', recent=(), descriptions=(),
+                         overview=None, tone='witty', jid=None):
+    deadline = time.monotonic() + TWEET_DEADLINE_SECONDS
+
+    def run_tweet(args, job_id, timeout):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise LocalProcessingTimeout('Local tweet drafting timed out.')
+        return run(args, job_id, timeout=min(timeout, remaining))
+
+    while not POST_DRAFT_LOCK.acquire(timeout=max(0, min(.2, deadline - time.monotonic()))):
         if jid:
             check(jid)
-        return draft_video_tweet(ROOT, run, transcript, visual=visual, note=note, previous=previous, recent=recent,
-                                 descriptions=descriptions, jid=jid)
+        if time.monotonic() >= deadline:
+            raise LocalProcessingTimeout('Local tweet drafting timed out.')
+    try:
+        if jid:
+            check(jid)
+        return draft_video_tweet(ROOT, run_tweet, transcript, visual=visual, note=note, previous=previous,
+                                 recent=recent, descriptions=descriptions, overview=overview, tone=tone, jid=jid)
+    finally:
+        POST_DRAFT_LOCK.release()
 
 
-def branded_editor(hook, captions):
+def draft_clip_tweet(clip, transcript, visual, *, note='', previous='', recent=(), tone=None, jid=None):
+    # Legacy requests without a tone or overview use the original transcript-based draft.
+    overview = saved_overview(clip) if tone is not None else None
+    if overview is not None:
+        # Signal labels and OCR excerpts do not establish what happened.
+        if overview.startswith(('The clip centers on a peak', 'The clip includes the on-screen text',
+                                'The clip includes the line')):
+            overview = ''
+        if not overview and len(tweet_anchors(f'{note} {transcript}')) < 2:
+            return ClipTweetDraft(issue=TWEET_NEEDS_CONTEXT)
+        previous = previous.split('\n#', 1)[0]
+        recent = tuple(line.split('\n#', 1)[0] for line in recent)
+    descriptions = tweet_descriptions(clip)
+    issue = 'The local model is unavailable and there’s no grounded fallback for this clip.'
+    if model_ready(ROOT):
+        issue = 'The draft couldn’t be verified against the clip overview or dialogue.'
+        try:
+            draft = generate_video_tweet(transcript, visual, note=note, previous=previous, recent=recent,
+                                         descriptions=descriptions, overview=overview, tone=tone or 'witty', jid=jid)
+            if isinstance(draft, SharedTweet):
+                return ClipTweetDraft(post=draft)
+            if draft and draft.strip():
+                return ClipTweetDraft(legacy_text=draft.strip())
+        except InterruptedError:
+            raise
+        except (RuntimeError, OSError, ValueError) as error:
+            issue = ('The local model ran out of time and there’s no grounded fallback for this clip.'
+                     if isinstance(error, LocalProcessingTimeout)
+                     else 'The local model couldn’t return a usable draft and there’s no grounded fallback for this clip.')
+            log.warning('On-video tweet draft failed: %s', error)
+    line = fallback_video_tweet(transcript, note=note, previous=previous, recent=recent,
+                               descriptions=descriptions, overview=overview or '', tone=tone or 'witty')
+    if not line:
+        return ClipTweetDraft(issue=issue)
+    if overview is None:
+        return ClipTweetDraft(legacy_text=line)
+    post = shared_tweet(line, overview, note, transcript)
+    return ClipTweetDraft(post=post) if post else ClipTweetDraft(issue='There isn’t enough detail for two relevant hashtags.')
+
+
+def is_shared_draft(clip):
+    return (clip.get('suggested_post') or {}).get('kind') == SHARED_TWEET
+
+
+def invalidate_legacy_post(clip):
+    if not is_shared_draft(clip):
+        clip.pop('suggested_post', None)
+
+
+def branded_editor(hook, captions, tone='witty'):
     quotes = [cue['text'] for cue in captions if 15 <= len(cue['text']) <= 180]
     quote = max(quotes, key=lambda text: (text.endswith(('.', '!', '?')), -abs(len(text) - 76)), default='')
-    return EditorSettings(layout='clipfrenzy', hook=hook, quote=quote).model_dump()
+    return EditorSettings(layout='clipfrenzy', hook=hook, quote=quote, tweet_tone=tone).model_dump()
+
+
+def backfill_clip_tweets(db):
+    for row in db.execute('SELECT data FROM clips').fetchall():
+        clip = json.loads(row[0])
+        editor = clip.get('editor') or {}
+        if editor.get('hook', '').strip():
+            continue
+        if editor.get('layout') != 'clipfrenzy' and (editor or not clip.get('job_id')):
+            continue
+        if editor and needs_shared_backfill(clip):
+            continue
+        captions = clip_captions(source_captions(clip), clip['start'], clip['end'])
+        hook = fallback_video_tweet(tweet_transcript(captions), note=editor.get('note', ''),
+                                    descriptions=tweet_descriptions(clip))
+        if hook or not editor:
+            clip['editor'] = {**editor, 'hook': hook} if editor else branded_editor(hook or '', captions)
+            clip['revision'] += 1
+            db.execute('UPDATE clips SET data=? WHERE id=?', (json.dumps(clip), clip['id']))
 
 
 def render_card_media(clip, video, asset, jid=None):
@@ -726,39 +858,31 @@ def process(j):
                     dict(c, start=c['start'] + offset, end=c['end'] + offset) for c in captions
                 ])
             record.update(fallback_clip_details(record, visual))
-            if can_draft:
-                stage(jid, 'writing TikTok post drafts', step={'current': index, 'total': total})
-            details = {field: record[field] for field in ('title', 'overview')}
-            draft = suggested_post(captions, jid=jid, visual=visual, details=details)
-            record['suggested_post'] = draft
+            transcript = tweet_transcript(captions)
             record['visual_context'] = visual
             record['gallery_title'] = record['title']
-            record.update({key: draft[key] for key in ('title', 'overview') if draft.get(key)})
-            transcript = tweet_transcript(captions)
-            title = ' '.join(tweet_words(draft.get('title', '')))
-            if title and f' {title} ' not in f" {' '.join(tweet_words(transcript))} ":
-                record['gallery_title'] = draft['title']
-            hook = ''
+            details = {}
             if can_draft:
-                recent = [record['editor']['hook'] for record in records if record['editor']['hook']]
-                try:
-                    hook = generate_video_tweet(transcript, visual, recent=recent,
-                                               descriptions=tweet_descriptions(record), jid=jid) or ''
-                except InterruptedError:
-                    raise
-                except (RuntimeError, OSError, ValueError) as error:
-                    log.warning('On-video tweet draft failed: %s', error)
-            record['editor'] = branded_editor(hook, captions)
+                stage(jid, 'writing clip tweets', step={'current': index, 'total': total})
+                if len(tweet_anchors(transcript)) >= 2 or visual.get('screen_text'):
+                    try:
+                        with POST_DRAFT_LOCK:
+                            check(jid)
+                            details = describe_clip(ROOT, run, transcript, visual, jid=jid)
+                    except InterruptedError:
+                        raise
+                    except (RuntimeError, OSError, ValueError) as error:
+                        log.warning('Clip description draft failed: %s', error)
+            record.update({key: details[key] for key in ('title', 'overview') if details.get(key)})
+            title = ' '.join(tweet_words(details.get('title', '')))
+            if title and f' {title} ' not in f" {' '.join(tweet_words(transcript))} ":
+                record['gallery_title'] = details['title']
+            recent = [record['editor']['hook'] for record in records if record['editor']['hook']]
+            tone = s.get('tweet_tone', 'witty')
+            draft = draft_clip_tweet(record, transcript, visual, tone=tone, recent=recent, jid=jid)
+            record['editor'] = branded_editor(draft.text, captions, tone)
+            record['suggested_post'] = draft.suggested_post()
             records.append(record)
-        for index, record in enumerate(records, 1):
-            check(jid)
-            stage(jid, 'preparing previews', step={'current': index, 'total': total})
-            try:
-                render_card_media(record, v, 'poster.jpg', jid)
-            except InterruptedError:
-                raise
-            except (OSError, RuntimeError) as error:
-                log.warning('Could not prepare a clip poster: %s', error)
         with JOB_LOCK:
             check(jid)
             current = get('jobs', jid)
@@ -794,7 +918,7 @@ def process(j):
                     dict(c, start=c['start'] + clip['start'], end=c['end'] + clip['start'])
                     for c in captions
                 ]
-                current.pop('suggested_post', None)
+                invalidate_legacy_post(current)
                 current.update(source_captions=absolute, transcribed=True,
                                captions=clip_captions(absolute, current['start'], current['end']),
                                revision=current['revision'] + 1)
@@ -909,9 +1033,23 @@ def worker():
 
 @asynccontextmanager
 async def lifespan(app):
-    init_db(); STOP.clear(); thread=threading.Thread(target=worker,daemon=True); thread.start()
-    yield
-    STOP.set(); thread.join(timeout=5)
+    ROOT.mkdir(parents=True, exist_ok=True)
+    # Keep the lock file in place so all processes lock the same inode.
+    with (ROOT / '.clipper.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise RuntimeError(f'A Clipper backend is already using this workspace ({ROOT}).') from error
+
+        init_db()
+        STOP.clear()
+        thread = threading.Thread(target=worker, daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            STOP.set()
+            thread.join()
 
 app=FastAPI(title='AI Video Clipper',lifespan=lifespan)
 
@@ -1093,6 +1231,9 @@ def post_draft(data: DraftInput):
 def card_media(ident: str, asset: Literal['poster.jpg', 'preview.mp4']):
     clip = get('clips', ident)
     video = source_video(clip['video_id'])
+    if needs_shared_backfill(clip):
+        fill_shared_post(clip, DraftRequest())
+        clip = get('clips', ident)
     try:
         path = render_card_media(clip, video, asset)
     except (RuntimeError, OSError) as error:
@@ -1113,14 +1254,61 @@ def tweet_preview(ident: str, hook: str = Query(max_length=140)):
                     headers={'Cache-Control': 'no-store'})
 
 
+def shared_post_response(clip):
+    manual_post = (clip.get('editor') or {}).get('post')
+    if manual_post is not None:
+        return {'status': 'ready', 'post': manual_post}
+    return clip['suggested_post']
+
+
+def fill_shared_post(clip, data):
+    editor = clip.get('editor') or {}
+    cached = clip.get('suggested_post') or {}
+    automatic = not data.retry and data.note is None
+    if is_shared_draft(clip) and automatic:
+        return shared_post_response(clip)
+    note = data.note.strip() if data.note is not None else editor.get('note', '')
+    draft = draft_clip_tweet(clip, tweet_transcript(clip['captions']), clip.get('visual_context'),
+                            note=note, tone=editor.get('tweet_tone', 'witty'))
+    with JOB_LOCK:
+        current = get('clips', clip['id'])
+        current_editor = current.get('editor') or {}
+        if automatic and is_shared_draft(current):
+            return shared_post_response(current)
+        if (current['revision'] != clip['revision'] or current.get('overview') != clip.get('overview')
+                or current_editor.get('note', '') != editor.get('note', '')):
+            raise HTTPException(409, 'The clip changed while drafting. Try again.')
+        if data.note is not None:
+            current_editor['note'] = note
+        if draft.text and not current_editor.get('hook', '').strip() and not current.get('hook_edited'):
+            current_editor['hook'] = draft.text
+            current['revision'] += 1
+        current['editor'] = current_editor
+        overview = saved_overview(clip)
+        if overview:
+            current.setdefault('overview', overview)
+        current['suggested_post'] = draft.suggested_post(previous_post=cached.get('post'))
+        update_clip_record(current)
+    return shared_post_response(current)
+
+
+def needs_shared_backfill(clip):
+    editor = clip.get('editor') or {}
+    return (editor.get('layout') == 'clipfrenzy' and not is_shared_draft(clip)
+            and bool(saved_overview(clip).strip()))
+
+
 @app.post('/api/clips/{ident}/suggested-post')
 def get_suggested_post(ident: str, data: DraftRequest | None = None):
     data = data or DraftRequest()
     clip = get('clips', ident)
     editor = clip.get('editor') or {}
+    cached = clip.get('suggested_post') or {}
+    if editor.get('layout') == 'clipfrenzy' and (is_shared_draft(clip) or needs_shared_backfill(clip)
+                                               or data.note or data.retry):
+        return fill_shared_post(clip, data)
     if editor.get('post') is not None:
         return {'status': 'ready', 'post': editor['post']}
-    cached = clip.get('suggested_post') or {}
     post = cached.get('post') or {}
     if not data.retry and data.note is None:
         if post.get('description') and post.get('hashtags'):
@@ -1228,7 +1416,7 @@ def trim(ident:str,b:Bounds):
         bounds(get('videos', clip['video_id']), b)
         if clip['start'] != b.start or clip['end'] != b.end:
             track = source_captions(clip) if 'editor' in clip else []
-            clip.pop('suggested_post', None)
+            invalidate_legacy_post(clip)
             clip.update(start=b.start, end=b.end, source_captions=track,
                         captions=clip_captions(track, b.start, b.end), revision=clip['revision'] + 1)
         return update_clip_record(clip)
@@ -1250,25 +1438,35 @@ def captions(ident:str,data:Captions):
         validate_captions(result, clip['end'] - clip['start'])
         start = clip['start']
         if clip['captions'] != result:
-            clip.pop('suggested_post', None)
+            invalidate_legacy_post(clip)
         clip.update(captions=result, revision=clip['revision'] + 1,
                     source_captions=[dict(c, start=c['start'] + start, end=c['end'] + start)
                                      for c in result])
         return update_clip_record(clip)
 
 
+def editor_caption_track(clip, video, edit):
+    if edit.source_captions is None:
+        return source_captions(clip)
+    track = [cue.model_dump() for cue in edit.source_captions]
+    validate_captions(track, video['duration'])
+    return track
+
+
 def apply_editor_edits(clip, video, edit):
     bounds(video, edit)
-    track = source_captions(clip)
-    if edit.source_captions is not None:
-        track = [c.model_dump() for c in edit.source_captions]
-        validate_captions(track, video['duration'])
+    track = editor_caption_track(clip, video, edit)
     captions = clip_captions(track, edit.start, edit.end)
-    saved_quote = (clip.get('editor') or {}).get('quote', '')
+    saved_editor = clip.get('editor') or {}
+    saved_quote = saved_editor.get('quote', '')
     if edit.editor.quote and edit.editor.quote != saved_quote and not any(cue['text'] == edit.editor.quote for cue in track):
         raise HTTPException(422, 'Choose the quote from the transcript.')
-    if (clip['captions'] != captions or (clip.get('editor') or {}).get('note', '') != edit.editor.note):
-        clip.pop('suggested_post', None)
+    if clip['captions'] != captions or saved_editor.get('note', '') != edit.editor.note:
+        invalidate_legacy_post(clip)
+    if edit.editor.hook != saved_editor.get('hook', ''):
+        clip['hook_edited'] = not (edit.tweet_draft and edit.editor.hook == edit.tweet_draft.text)
+    if edit.tweet_draft:
+        clip['suggested_post'] = ClipTweetDraft(post=edit.tweet_draft).suggested_post()
     clip.update(start=edit.start, end=edit.end, editor=edit.editor.model_dump(),
                 source_captions=track, captions=captions,
                 revision=clip['revision'] + 1)
@@ -1278,6 +1476,8 @@ def apply_clip_description(clip, details):
     if details.title is not None:
         clip['gallery_title'] = details.title.strip()
     if details.overview is not None:
+        if details.overview.strip() != clip.get('overview', '') and is_shared_draft(clip) and not clip['suggested_post'].get('post'):
+            clip.pop('suggested_post')
         clip['overview'] = details.overview.strip()
 
 
@@ -1288,6 +1488,7 @@ def apply_clip_hook(clip, hook):
     hook = hook.strip()
     if hook != editor.get('hook', ''):
         clip['editor'] = {**editor, 'hook': hook}
+        clip['hook_edited'] = True
         clip['revision'] += 1
 
 
@@ -1346,24 +1547,22 @@ def review_clip(ident: str, review: ClipReview):
 
 
 @app.post('/api/clips/{ident}/video-tweet')
-def regenerate_video_tweet(ident: str, edit: EditorEdits):
-    import cv2
-
+def regenerate_video_tweet(ident: str, edit: TweetDraftRequest):
     clip = get('clips', ident)
     video = get('videos', clip['video_id'])
     bounds(video, edit)
-    track = source_captions(clip)
-    if edit.source_captions is not None:
-        track = [cue.model_dump() for cue in edit.source_captions]
-        validate_captions(track, video['duration'])
+    track = editor_caption_track(clip, video, edit)
     transcript = tweet_transcript(clip_captions(track, edit.start, edit.end))
     if len(transcript) > 30000:
         raise HTTPException(422, 'Shorten the selection before regenerating the on-video tweet.')
-    if not model_ready(ROOT):
-        raise HTTPException(503, 'Set up the local drafting model to regenerate the on-video tweet.')
+    tone = edit.tone
+    if tone is None and saved_overview(clip):
+        tone = edit.editor.tweet_tone
     same_trim = (edit.start, edit.end) == (clip['start'], clip['end'])
     visual = clip.get('visual_context') if same_trim else None
-    if not visual:
+    if tone is None and not visual and model_ready(ROOT):
+        import cv2
+
         try:
             source = source_video(clip['video_id'])
             candidate = {'start': edit.start, 'end': edit.end, 'event': clip.get('event')}
@@ -1372,18 +1571,16 @@ def regenerate_video_tweet(ident: str, edit: EditorEdits):
             visual = read_visual_context(source, candidate, region, detector, shutil.which('tesseract') is not None, None)
         except (HTTPException, RuntimeError, OSError, cv2.error):
             visual = None
-    try:
-        recent = [(item.get('editor') or {}).get('hook', '') for item in all_rows('clips')
-                  if item['video_id'] == clip['video_id'] and item['id'] != ident]
-        tweet = generate_video_tweet(transcript, visual, note=edit.editor.note, previous=edit.editor.hook,
-                                     recent=[line for line in recent if line.strip()],
-                                     descriptions=tweet_descriptions(clip))
-    except (RuntimeError, OSError, ValueError) as error:
-        log.warning('On-video tweet draft failed: %s', error)
-        raise HTTPException(503, 'Couldn’t write an on-video tweet. Try regenerating.') from error
-    if not tweet:
-        raise HTTPException(422, 'Write the hook yourself or add a short What happened? note and try again.')
-    return {'tweet': tweet}
+    recent = [(item.get('editor') or {}).get('hook', '') for item in all_rows('clips')
+              if item['video_id'] == clip['video_id'] and item['id'] != ident]
+    draft = draft_clip_tweet(clip, transcript, visual, note=edit.editor.note, previous=edit.editor.hook,
+                            recent=[line for line in recent if line.strip()], tone=tone)
+    if not draft.text:
+        raise HTTPException(422, f'{draft.issue} Write a tweet or add a specific What happened? note and regenerate.')
+    response = {'tweet': draft.text}
+    if draft.post:
+        response['post'] = draft.post.model_dump()
+    return response
 
 
 @app.get('/api/clips/{ident}/subtitles')
@@ -1421,6 +1618,11 @@ def tiktok_options(clip):
     if revision:
         render['media_revision'] = revision
     return render
+
+
+def needs_export_tweet(render):
+    editor = render.get('editor') or {}
+    return editor.get('layout') == 'clipfrenzy' and not editor['brand']['hook']
 
 
 def portrait_export_key(clip, options):
@@ -1474,7 +1676,10 @@ def existing_tiktok_export(clip, render):
 @app.get('/api/clips/{ident}/tiktok-export')
 def tiktok_export_status(ident: str):
     clip = get('clips', ident)
-    file, job = existing_tiktok_export(clip, tiktok_options(clip))
+    render = tiktok_options(clip)
+    if needs_export_tweet(render):
+        return {'state': 'blocked', 'detail': MISSING_TWEET}
+    file, job = existing_tiktok_export(clip, render)
     if file:
         return {'state': 'completed', 'export_id': file['id']}
     return {'state': job['state'] if job else 'idle'}
@@ -1495,6 +1700,8 @@ def export(ident: str, options: ExportOptions, tiktok: bool = False):
         editor = render.get('editor')
         if editor and editor['layout'] == 'split' and not (editor['facecam'] and editor['main']):
             raise HTTPException(422, 'Select both the facecam and main video regions before exporting.')
+        if needs_export_tweet(render):
+            raise HTTPException(422, MISSING_TWEET)
         if options.edit:
             apply_editor_edits(clip, source_video(clip['video_id']), options.edit)
             update_clip_record(clip)

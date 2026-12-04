@@ -19,7 +19,7 @@ python -m pip install -r backend/requirements-transcription.txt
 ./start.command
 ```
 
-Open **http://127.0.0.1:8000**. Keep the terminal open and stop the server with Control-C. Run `./start.command` from the project root each time. It builds the frontend when production assets are missing and prefers Homebrew's `ffmpeg-full` for burned-in captions. Use Python 3.11 and a native arm64 terminal on Apple Silicon. Whisper runs locally on the CPU with int8 quantization. Node 22.12 or newer is recommended.
+Open **http://127.0.0.1:8000**. The server runs in the terminal that launched it. Press Control-C there to stop it and release port 8000. Closing Safari or VS Code leaves a server running in a separate terminal. Run `./start.command` from the project root. If Clipper is already serving on port 8000, the launcher prints its URL and exits successfully. If the port is occupied by another app, it reports the conflict and leaves that app running. The launcher builds the frontend when production assets are missing and prefers Homebrew's `ffmpeg-full` for burned-in captions. Use Python 3.11 and a native arm64 terminal on Apple Silicon. Whisper runs locally on the CPU with int8 quantization. Node 22.12 or newer is recommended.
 
 The first automatic transcription downloads the `base.en` Whisper model (internet and disk space required). Subsequent runs reuse the model cache. For multilingual speech set `export WHISPER_MODEL=base` before starting; `tiny.en` is a smaller English option. Install errors or model download failures do not disable analysis, manual captions, clipping, or export. For a SOCKS proxy, additionally install `httpx[socks]` in the venv.
 
@@ -43,16 +43,16 @@ The app also accepts a compatible local GGUF through the `CLIPPER_TEXT_MODEL` en
 ### Generate clips
 
 1. Use **Upload video**, select an existing source, or read the original in place with **Open local video**. To open in place, select the video in Finder, press Option–Command–C, and choose **Paste path** in Clipper.
-2. Choose **Best moments**, **Funny reactions**, or **Gameplay highlights**, then click **Generate clips**. Clipper finds candidate peaks in the audio and optional visible chat, then ranks them using the selected type, Whisper transcripts, motion, and available visual cues. Open **Advanced** to change detection settings or mark the chat region on a still. A purple progress bar appears beneath **Generate clips** immediately. It animates during unmeasured stages and fills as counted drafts or previews finish. **Cancel** and **Retry** appear beside the status when applicable.
+2. Choose **Best moments**, **Funny reactions**, or **Gameplay highlights** and pick a **Tweet tone**. The default is **Witty**. Click **Generate clips**. Clipper ranks candidate peaks and drafts one short English tweet from each clip overview. The tweet and its two or three hashtags go on the ClipFrenzy video and into the suggested TikTok caption before the preview opens. Open **Advanced** to change detection settings or mark the chat region on a still. **Cancel** and **Retry** appear beside the progress status when applicable.
 3. **Review queue** shows one clip at a time for the selected recording, with a playable 9:16 preview, source timestamps, an overview, and TikTok post text when available. **Keep** saves pending edits and moves the clip to **Saved clips**. **Skip** saves edits and sends the clip to the back of the queue. **Trash** deletes the clip record and preserves the source and existing exports. Queue order and saved clips persist across reloads. New generations append to the queue.
 
 ### Edit a clip
 
 Use **Edit clip** to drag the trim handles or enter exact timestamps. New clips start in **ClipFrenzy**. Upload the shared profile picture from the workspace header, then drag the profile and tweet independently in the editor and save their positions per clip. The charcoal post card includes a decorative Follow pill, engagement counts, time, date, and views. The editor, gallery, TikTok dialog, and MP4 use the same artwork. Turn on an exact transcript quote to include a second line. **Framing** also offers **Full Frame** and **Facecam + Main Video**.
 
-Use **Edit details** on the card to change the gallery title or overview. Use **Edit tweet** on the same card to type a separate on-video tweet and see it over the preview while it plays. **Save tweet** applies it to the clip and future exports. In **Edit clip**, **Regenerate** asks the local model for a short viewer reaction, and **Save edits** applies the draft.
+Use **Edit details** on the card to change the gallery title or overview. Use **Edit tweet** to change the on-video text directly. In **Edit clip**, choose a **Tweet tone** and use **Regenerate on-video tweet** or **Regenerate caption** to replace that field. Regeneration also refreshes the shared suggestion, and manual edits in the other field are preserved. **Save edits** applies the draft.
 
-Automatic drafting checks for copies of the title, overview, and opening dialogue. It retries on the specific moment if the first draft fails the checks. A clip with no accepted reaction shows **Needs editing**.
+Automatic tweet drafting checks the reaction against the overview and dialogue. Drafting, review, and retries share a 75-second deadline. Clipper uses a grounded fallback when it has enough evidence. A clip with no accepted reaction shows **Needs editing**.
 
 Subtitle timings stay anchored to the source as you change the trim. In ClipFrenzy, spoken subtitles sit in the center of the black space below the footage and are slightly larger than the tweet text. Correct subtitles, pick a style, and use **Show subtitles** to control their visibility in the preview and MP4. **Download SRT** uses the saved trim and caption track. Click **Save edits** to apply your changes. The editor automatically creates a playable excerpt if the saved preview is unavailable or the browser cannot decode the source. Use **Rebuild preview** to retry.
 
@@ -79,7 +79,7 @@ TikTok Inbox upload requires a registered developer app with the Content Posting
 - `frontend/src/main.jsx`, `SuggestedClip.jsx`, `ClipEditor.jsx`, and `PrepareTikTokPost.jsx`: generation workspace, result cards, editor, and TikTok dialog.
 - `backend/tests/test_workflow.py`: synthetic media and API integration tests.
 
-SQLite uses WAL and one JSON record per entity in videos/clips/jobs/exports tables. Jobs are stored before queueing. Interrupted queued/running jobs are marked failed on restart with a retry message. Start only **one backend process**; do not use uvicorn `--workers` or development reload for ongoing jobs. The in-memory queue dispatches work; SQLite stores durable job state but interrupted jobs require explicit resubmission.
+SQLite uses WAL and one JSON record per entity in videos/clips/jobs/exports tables. Jobs are stored before queueing. On startup, the backend locks its workspace before opening SQLite and marking interrupted jobs failed. The lock is held until the worker stops. Use one Uvicorn worker and avoid development reload during ongoing jobs. The in-memory queue dispatches work. Interrupted jobs require explicit resubmission.
 
 Default data layout:
 
@@ -123,7 +123,7 @@ See `VERIFICATION.md` for what was actually checked and remaining blockers. From
 
 ## Limitations and troubleshooting
 
-- **Open issue — missing on-video tweets.** The tweet still does not reliably appear in freshly generated clips. A fresh run with scripted model responses verified the retry and rendering in the browser preview and 1080 × 1920 MP4. The real local model's drafts for the airport excerpt failed the quality checks, leaving the tweet blank. Follow-up should check real-model draft acceptance and trace the accepted text through the saved clip, preview, and export.
+- ClipFrenzy saves its on-video reaction separately from the gallery title. If the local model cannot draft a grounded reaction, the offline fallback only drafts when it can identify a specific action and why it stands out. **Needs editing** means the clip needs a written tweet or a more specific **What happened?** note before ClipFrenzy export.
 - Start with short sections. Streams of 8–10 hours are unbenchmarked. Analysis reads the duration of the source and temporary samples grow with its length. Uploads also generate a full-length preview.
 - Music, shouting, and scene changes can trigger false positives. Chat detection measures changes in a selected on-screen area. Optional OCR samples frames for readable text. Review the suggested clips for context.
 - Highlight ranking was checked on controlled candidates. Ranking quality on full-length streams remains unbenchmarked.

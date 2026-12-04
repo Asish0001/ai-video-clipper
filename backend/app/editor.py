@@ -5,6 +5,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from .branding import (DARK, FOOTAGE_HEIGHT, FOOTAGE_TOP, HEIGHT, HOOK_BOX, HOOK_ORIGIN,
                        PROFILE_BOX, PROFILE_ORIGIN, WIDTH)
+from .context import SharedTweet, TweetTone
 
 
 class Region(BaseModel):
@@ -55,6 +56,7 @@ class EditorSettings(BaseModel):
     hook: str = Field(default='', max_length=140)
     quote: str = Field(default='', max_length=180)
     show_quote: bool = False
+    tweet_tone: TweetTone = 'witty'
     profile_position: ProfilePosition = Field(default_factory=ProfilePosition)
     hook_position: HookPosition = Field(default_factory=HookPosition)
 
@@ -62,6 +64,7 @@ class EditorSettings(BaseModel):
 class EditorEdits(Bounds):
     editor: EditorSettings
     source_captions: list[Caption] | None = Field(default=None, max_length=5000)
+    tweet_draft: SharedTweet | None = None
 
 
 def source_captions(clip):
