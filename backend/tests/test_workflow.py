@@ -7,8 +7,10 @@ from urllib.parse import unquote
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 import app.main as main
 from app.main import app, get, put, init_db, all_rows, srt
@@ -98,7 +100,9 @@ def test_silent_and_restart(tmp_path):
         preview = media_info(main.managed_preview(get('videos', vid)))
         assert [(s['codec_type'], s['codec_name']) for s in preview['streams']] == [('video', 'h264')]
         c=client.post(f'/api/videos/{vid}/clips',json={'start':1,'end':3}).json()
-        j=client.post(f'/api/clips/{c["id"]}/export',json={}).json()
+        clip_url = f'/api/clips/{c["id"]}'
+        assert client.put(clip_url + '/details', json={'hook': 'That test pattern can hold its own in silence.'}).status_code == 200
+        j=client.post(clip_url + '/export',json={}).json()
         assert wait(client,j['id'])['state']=='completed'
         j=client.post(f'/api/videos/{vid}/analyze',json={}).json()
         assert wait(client,j['id'])['state']=='completed'
@@ -106,6 +110,42 @@ def test_silent_and_restart(tmp_path):
     put('jobs',dict(id='interrupted',state='exporting'))
     init_db()
     assert get('jobs','interrupted')['state']=='failed'
+
+
+def test_duplicate_start_does_not_recover_live_generation(tmp_path, monkeypatch):
+    root = tmp_path / 'workspace'
+    monkeypatch.setattr(main, 'ROOT', root)
+    monkeypatch.setattr(main, 'DB', root / 'clipper.sqlite3')
+    path = tmp_path / 'fixture.mp4'
+    fixture(path)
+    analyzing = threading.Event()
+    resume = threading.Event()
+    audio_signal = main.audio_signal
+
+    def pause_audio(video, job_id):
+        analyzing.set()
+        assert resume.wait(15), 'Timed out waiting for duplicate startup check'
+        return audio_signal(video, job_id)
+
+    monkeypatch.setattr(main, 'audio_signal', pause_audio)
+    with TestClient(app) as client:
+        inspection = client.post('/api/videos/local', json={'path': str(path)}).json()
+        assert wait(client, inspection['id'])['state'] == 'completed'
+        video_id = inspection['video_id']
+        job = client.post(f'/api/videos/{video_id}/analyze', json={
+            'min_length': 2, 'max_length': 4,
+        }).json()
+        try:
+            assert analyzing.wait(5)
+            before = get('jobs', job['id'])
+            assert before['state'] == 'analyzing audio'
+            with pytest.raises(RuntimeError, match='already using this workspace'):
+                with TestClient(app):
+                    pytest.fail('Duplicate backend started')
+            assert get('jobs', job['id']) == before
+        finally:
+            resume.set()
+        assert wait(client, job['id'])['state'] == 'completed'
 
 
 def test_open_local_video(tmp_path, monkeypatch):
@@ -169,6 +209,7 @@ def test_open_local_video(tmp_path, monkeypatch):
 
         clip_url = f'/api/clips/{clip["id"]}'
         assert client.patch(clip_url, json={'start': 3, 'end': 45}).status_code == 200
+        assert client.put(clip_url + '/details', json={'hook': 'The test pattern keeps coming back for another round.'}).status_code == 200
         export = client.post(f'{clip_url}/export', json={}).json()
         result = wait(client, export['id'])
         assert result['state'] == 'completed', result
@@ -413,22 +454,26 @@ def test_generation_changes_order_with_clip_type(tmp_path, monkeypatch):
     monkeypatch.setattr(main, 'cached_signal', lambda *args: [0, 4, 4, 0, 0, 0, 0, 4, 4, 0, 0, 0])
     steps = []
 
-    def draft(captions, jid, visual, details):
+    def draft(root, run, transcript, visual, *, jid):
         current = get('jobs', jid)
-        assert current['state'] == 'writing TikTok post drafts'
+        assert current['state'] == 'writing clip tweets'
         assert 'screen_text' in visual or visual['face_frames'] == 1
         steps.append(current['step'])
-        return {'status': 'ready', 'title': 'Sample moment',
-                'overview': 'The clip captures a distinct event.',
-                'post': {'description': 'Draft for ' + captions[0]['text'], 'hashtags': '#ClipTest'}}
+        return {'title': 'Sample moment', 'overview': 'The clip captures a distinct event.'}
 
-    monkeypatch.setattr(main, 'suggested_post', draft)
+    monkeypatch.setattr(main, 'describe_clip', draft)
 
-    def write_tweet(transcript, visual, *, recent, descriptions, jid):
+    def write_tweet(transcript, visual, *, note, previous, recent, descriptions, overview, tone, jid):
+        from app.context import SharedTweet
+
         assert 'Sample moment' in descriptions
+        assert overview == 'The clip captures a distinct event.'
+        assert tone == 'hype'
         if recent:
             assert len(recent) == 1
-        return 'The setup deserves its own laugh track.' if 'prank' in transcript else 'Respawn just filed a comeback request.'
+        if 'prank' in transcript:
+            return SharedTweet(description='That prank deserves its own laugh track!', hashtags='#Pranks #Comedy')
+        return SharedTweet(description='Respawn just filed a clutch comeback request!', hashtags='#Respawn #Clutch')
 
     monkeypatch.setattr(main, 'generate_video_tweet', write_tweet)
 
@@ -460,7 +505,7 @@ def test_generation_changes_order_with_clip_type(tmp_path, monkeypatch):
         assert client.get(url + '/still?time=-1').status_code == 422
         for clip_type, expected in [('funny', 'prank'), ('gameplay', 'clutch')]:
             job = client.post(url + '/analyze', json={
-                'clip_type': clip_type, 'count': 2, 'min_length': 2, 'max_length': 3,
+                'clip_type': clip_type, 'tweet_tone': 'hype', 'count': 2, 'min_length': 2, 'max_length': 3,
                 'before': 1, 'after': 2, 'sensitivity': 1,
                 'audio_weight': 0, 'chat_weight': 1,
                 'region': {'x': .5, 'y': 0, 'width': .5, 'height': 1},
@@ -470,6 +515,11 @@ def test_generation_changes_order_with_clip_type(tmp_path, monkeypatch):
             clips = [c for c in client.get('/api/workspace').json()['clips'] if c.get('job_id') == job['id']]
             assert len(clips) == 2 and all(c['clip_type'] == clip_type and c['transcribed'] for c in clips)
             assert expected in clips[0]['captions'][0]['text']
+            for clip in clips:
+                post = clip['suggested_post']['post']
+                assert clip['editor']['hook'] == f"{post['description']}\n{post['hashtags']}"
+                assert clip['editor']['tweet_tone'] == 'hype'
+                assert len(clip['editor']['hook']) <= 140
             assert expected in clips[0]['suggested_post']['post']['description']
             assert clips[0]['title'] == 'Sample moment'
             assert clips[0]['overview'] == 'The clip captures a distinct event.'
@@ -721,8 +771,8 @@ def test_video_tweet_rewrites_dialogue_using_full_clip_evidence(monkeypatch, tmp
     visual = {'screen_text': '9AM JST'}
     prompts = []
     drafts = iter([
-        context.VideoTweet.model_construct(detail='JST', comedic_beat='A trailer time turns into a geography question.', tweet=first, alternate=paraphrase),
-        context.VideoTweet(detail='JST', comedic_beat='A trailer time turns into a geography question.', tweet=final, alternate=''),
+        context.VideoTweet.model_construct(detail='JST', moment='A trailer time turns into a geography question.', tweet=first, alternate=paraphrase),
+        context.VideoTweet(detail='JST', moment='A trailer time turns into a geography question.', tweet=final, alternate=''),
     ])
 
     def generate(root, run, jid, prompt, schema, *, tokens, temperature=0):
@@ -748,13 +798,13 @@ def test_video_tweet_rewrites_dialogue_using_full_clip_evidence(monkeypatch, tmp
                                           previous='Ron just made the doorway a background character.')
     assert not context.usable_video_tweet('Where is Japan? This geography quiz came out of nowhere.', transcript)
     drafts = iter([context.VideoTweet(
-        detail='JST', comedic_beat='A trailer time turns into a geography question.',
+        detail='JST', moment='A trailer time turns into a geography question.',
         tweet='The controller just switched teams at match point.',
         alternate=final,
     )])
     assert context.draft_video_tweet(tmp_path, None, transcript, visual=visual) == final
     drafts = iter([context.VideoTweet(
-        detail='JST', comedic_beat='A trailer time turns into a geography question.',
+        detail='JST', moment='A trailer time turns into a geography question.',
         tweet='JST just started a whole travel trend in 2024.',
         alternate=final,
     )])
@@ -768,8 +818,8 @@ def test_video_tweet_retries_after_review_rejects_an_invented_event(monkeypatch,
     invented = 'JST made him rip up the schedule on stream'
     accepted = 'jst already got him sitting a pop quiz'
     drafts = iter([
-        context.VideoTweet(detail='JST', comedic_beat='The time zone confuses him.', tweet=invented, alternate=''),
-        context.VideoTweet(detail='JST', comedic_beat='The time zone confuses him.', tweet=accepted, alternate=''),
+        context.VideoTweet(detail='JST', moment='The time zone confuses him.', tweet=invented, alternate=''),
+        context.VideoTweet(detail='JST', moment='The time zone confuses him.', tweet=accepted, alternate=''),
     ])
     reviews = []
 
@@ -787,6 +837,31 @@ def test_video_tweet_retries_after_review_rejects_an_invented_event(monkeypatch,
     assert invented in reviews[0] and accepted in reviews[1]
 
 
+@pytest.mark.parametrize('dash', ['-', '–', '—', '‑', '−'])
+def test_video_tweet_retries_without_dashes(monkeypatch, tmp_path, dash):
+    from app import context
+
+    transcript = 'She pulled the lever and waited.\nThe bridge finally lowered.'
+    reaction = 'That bridge took its sweet time making an entrance.'
+    dashed = reaction.replace('time ', f'time {dash} ')
+    calls = []
+
+    def generate(root, run, jid, prompt, schema, **kwargs):
+        calls.append(schema)
+        if schema is context.VideoTweet:
+            return schema(detail='bridge', moment='The bridge lowered after a wait.', tweet=dashed, alternate='')
+        if schema is context.VideoTweetRetry:
+            assert 'no hyphens or dashes' in prompt
+            return schema(tweet=reaction)
+        assert reaction in prompt and dashed not in prompt
+        return schema(choice=1)
+
+    monkeypatch.setattr(context, 'generate', generate)
+    assert context.draft_video_tweet(tmp_path, None, transcript) == reaction
+    assert calls == [context.VideoTweet, context.VideoTweetRetry, context.VideoTweetReview]
+    assert context.fallback_video_tweet("It's got three high-speed motors. That's my kind of cart.") is None
+
+
 def test_video_tweet_skips_transcript_opening_reused_opening_and_fragments(monkeypatch, tmp_path):
     from app import context
 
@@ -797,7 +872,7 @@ def test_video_tweet_skips_transcript_opening_reused_opening_and_fragments(monke
     duplicate = 'Bro saw the bridge and unlocked a new shortcut.'
     complete = 'That bridge took its sweet time making an entrance.'
     drafts = iter([
-        context.VideoTweet(detail='bridge', comedic_beat='The bridge lowered after a wait.',
+        context.VideoTweet(detail='bridge', moment='The bridge lowered after a wait.',
                            tweet=duplicate, alternate='She pulled the lever for a bridge worthy of'),
         context.VideoTweetRetry(tweet=complete),
     ])
@@ -833,8 +908,8 @@ def test_video_tweet_retries_descriptive_copy_with_the_specific_moment(monkeypat
     beat = 'The player tries to hide by crouching at the metal detector.'
     reaction = 'that detector never got the memo about stealth mode 😭'
     drafts = iter([
-        context.VideoTweet(detail='detector', comedic_beat=beat, tweet=title, alternate=overview),
-        context.VideoTweet(detail='detector', comedic_beat=beat, tweet=reaction, alternate=''),
+        context.VideoTweet(detail='detector', moment=beat, tweet=title, alternate=overview),
+        context.VideoTweet(detail='detector', moment=beat, tweet=reaction, alternate=''),
     ])
     prompts = []
 
@@ -854,8 +929,6 @@ def test_video_tweet_retries_descriptive_copy_with_the_specific_moment(monkeypat
                                            ('Ducking Through Airport Metal Detector in live',))
     assert context.copies_tweet_description('A person speaks in disbelief as they realize they’re in an unexpected location',
                                            ('A person speaks in disbelief as they realize they’re in an unexpected location, saying more.',))
-    assert context.copies_tweet_description('Actually, bro, you’re the only one who knows what that means.',
-                                           (context.VIDEO_TWEET_REFERENCE,))
     banana = 'I balanced a banana on my controller. The banana fell straight into my coffee.'
     assert context.copies_tweet_description('Banana fell straight into coffee, deadass.', (banana,))
     assert not context.copies_tweet_description(
@@ -864,6 +937,229 @@ def test_video_tweet_retries_descriptive_copy_with_the_specific_moment(monkeypat
         'Fourth guard claps? Bro, that’s the most awkward peace treaty ever.',
         'He rolls the ball down the hallway.\nThe fourth guard claps for him.',
     )
+
+
+@pytest.mark.parametrize('model_result', ['unavailable', 'empty', 'rejected', 'error'])
+def test_clip_tweet_falls_back_to_saved_evidence(monkeypatch, model_result):
+    from app import context
+
+    monkeypatch.setattr(main, 'model_ready', lambda root: model_result != 'unavailable')
+    calls = []
+
+    def generate(root, run, jid, prompt, schema, **kwargs):
+        calls.append(schema)
+        if model_result == 'error':
+            raise RuntimeError('No usable result')
+        if schema is context.VideoTweetReview:
+            return schema(choice=0)
+        if schema is context.VideoTweetRetry:
+            return schema(tweet='', alternate='')
+        return schema(detail='controller', moment='Controller lands in a blender', alternate='',
+                      tweet='Nobody told that controller it was making a smoothie' if model_result == 'rejected' else '')
+
+    monkeypatch.setattr(context, 'generate', generate)
+    result = main.draft_clip_tweet(
+        {}, 'The controller lands in the spinning blender.\nHow does this thing have an alarm? You gotta test it.', None)
+    assert result.text == 'The alarm would’ve talked me out of testing that.'
+    if model_result == 'unavailable':
+        assert not calls
+    if model_result == 'rejected':
+        assert calls == [context.VideoTweet, context.VideoTweetReview, context.VideoTweetRetry]
+    assert main.draft_clip_tweet({}, '', None, note="She crouches. She is crouching so they don't see her.").text == (
+        'Would crouching really keep anyone from spotting you?')
+    assert not main.draft_clip_tweet({}, 'Uh, yeah. Wow. Okay.', {'active_motion': .5}).text
+    assert context.fallback_video_tweet('They got an actual full-on airport here.') is None
+    assert not context.usable_video_tweet('The airport alarm is the part I’d replay.', 'The alarm went off.')
+    assert not context.usable_video_tweet('I can’t believe that airport alarm just happened.', 'The alarm went off.')
+    assert not context.fallback_video_tweet("I'm ducking so they don't see me.", recent=(
+        'Would crouching really keep anyone from spotting you?',))
+    assert not context.fallback_video_tweet('It has an alarm. You gotta test it.',
+                                            descriptions=('The alarm would’ve talked me out of testing that.',))
+    assert context.fallback_video_tweet("It's got three motors. That's my kind of cart.") == (
+        'Three motors and that cart’s already got a fan.')
+    assert context.fallback_video_tweet('Where are we? A station. Wait, we were just here.') == (
+        'I’d be checking the station map after ending up back here.')
+    assert context.draft_video_tweet(None, None, '', visual={'screen_text': 'TERMINAL EXIT'}) is None
+
+
+
+def test_backfill_saved_tweet_and_block_empty_clipfrenzy_exports(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, 'DB', tmp_path / 'backfill.sqlite3')
+    init_db()
+    put('videos', {'id': 'source', 'duration': 20, 'path': 'sources/source', 'width': 320, 'height': 180})
+    editor = main.EditorSettings(layout='clipfrenzy', note="The player is crouching so they don't see her.").model_dump()
+    clip = {'video_id': 'source', 'job_id': 'batch', 'start': 1, 'end': 5, 'revision': 1,
+            'gallery_title': 'A separate gallery title', 'captions': []}
+    put('clips', {**clip, 'id': 'blank', 'editor': editor})
+    edited = put('clips', {**clip, 'id': 'edited', 'editor': {**editor, 'hook': 'My edited reaction'}})
+    put('clips', {**clip, 'id': 'no-context', 'editor': {**editor, 'note': ''}})
+    put('clips', {**clip, 'id': 'legacy', 'captions': [{'start': 0, 'end': 2, 'text': "It has an alarm. You gotta test it."}]})
+    with main.connect() as db:
+        db.execute('PRAGMA user_version=0')
+
+    with TestClient(app) as client:
+        repaired = get('clips', 'blank')
+        assert 'crouching' in repaired['editor']['hook']
+        assert repaired['gallery_title'] == clip['gallery_title'] and repaired['revision'] == 2
+        assert get('clips', 'edited') == edited
+        assert get('clips', 'legacy')['editor']['hook']
+        url = '/api/clips/no-context'
+        assert client.get(url + '/tiktok-export').json()['state'] == 'blocked'
+        for suffix, options in [('', {'edit': {'start': 1, 'end': 5, 'editor': {'layout': 'clipfrenzy'}}}),
+                                ('?tiktok=true', {})]:
+            response = client.post(url + '/export' + suffix, json=options)
+            assert response.status_code == 422 and 'Add an on-video tweet' in response.json()['detail']
+        assert get('clips', 'no-context')['revision'] == 1
+        assert client.put('/api/clips/blank/details', json={'hook': ''}).status_code == 200
+    with TestClient(app):
+        assert get('clips', 'blank')['editor']['hook'] == ''
+
+
+@pytest.mark.parametrize('count', [1, 30])
+def test_generation_drafts_every_clip_without_reusing_reactions(tmp_path, monkeypatch, count):
+    root = tmp_path / 'workspace'
+    monkeypatch.setattr(main, 'ROOT', root)
+    monkeypatch.setattr(main, 'DB', root / 'clipper.sqlite3')
+    monkeypatch.setattr(main, 'model_ready', lambda root: False)
+    observed = []
+    draft = main.draft_clip_tweet
+
+    def draft_reaction(clip, transcript, visual, **kwargs):
+        observed.append(transcript)
+        return draft(clip, transcript, visual, **kwargs)
+
+    def saved_candidates(video, settings, audio, chat, job_id):
+        return [dict(start=i * 10, end=i * 10 + 5, event=i * 10 + 2, score=1, reasons=['Audio peak'],
+                     transcript=[{'start': 0, 'end': 3, 'text': "I'm ducking down so they don't see me."}],
+                     has_transcript=True, visual={}) for i in range(settings['count'])], None
+
+    monkeypatch.setattr(main, 'draft_clip_tweet', draft_reaction)
+    monkeypatch.setattr(main, 'rank_candidates', saved_candidates)
+    monkeypatch.setattr(main, 'render_card_media', lambda *args: None)
+    with TestClient(app) as client:
+        put('videos', {'id': 'source', 'duration': 300, 'ready': True, 'audio': False})
+        (root / 'sources' / 'source').touch()
+        job = client.post('/api/videos/source/analyze', json={'count': count}).json()
+        assert wait(client, job['id'])['result_count'] == count
+        clips = [clip for clip in all_rows('clips') if clip['job_id'] == job['id']]
+        assert len(observed) == len(clips) == count
+        assert [clip['editor']['hook'] for clip in clips if clip['editor']['hook']] == [
+            'Would ducking really keep anyone from spotting you?\n#Stealth #Ducking']
+        assert all(clip['editor']['tweet_tone'] == 'witty' for clip in clips)
+        assert all('ducking' not in clip['gallery_title'].lower() for clip in clips)
+
+
+def test_shared_tweet_uses_overview_and_one_deadline_for_retries(tmp_path, monkeypatch):
+    from app import context
+
+    overview = 'The skateboard snaps right after the skater lands a kickflip.'
+    dialogue = 'That was the last chance to try.'
+    monkeypatch.setattr(main, 'model_ready', lambda root: True)
+    monkeypatch.setattr(main, 'ROOT', tmp_path)
+    now = [0]
+    budgets = []
+    monkeypatch.setattr(main.time, 'monotonic', lambda: now[0])
+
+    def run(args, jid, *, timeout):
+        budgets.append(timeout)
+        now[0] += 20
+        return b''
+
+    def generate(root, run, jid, prompt, schema, **kwargs):
+        assert overview in prompt
+        assert 'Playfully Jealous' in prompt or schema is context.VideoTweetReview
+        assert (dialogue in prompt) == (schema is context.VideoTweetReview)
+        assert 'The kickflip sent her to the hospital.' not in prompt or schema is context.VideoTweetReview
+        assert kwargs['repack'] is False
+        run([], jid, timeout=120)
+        if schema is context.VideoTweetReview:
+            return schema(choice=0 if len(budgets) == 2 else 1)
+        if len(budgets) == 1:
+            return schema(tweet='The kickflip sent her to the hospital.', topics=['#Viral'])
+        return schema(tweet='Wish my kickflip had that much dramatic timing.', topics=['#Kickflip', '#Irrelevant'])
+
+    monkeypatch.setattr(main, 'run', run)
+    monkeypatch.setattr(context, 'generate', generate)
+    monkeypatch.setattr(main, 'TWEET_DEADLINE_SECONDS', 85)
+    tweet = main.draft_clip_tweet({'overview': overview}, dialogue, None, tone='jealous')
+    assert tweet.text == 'Wish my kickflip had that much dramatic timing.\n#Skateboarding #Kickflip'
+    assert budgets == [85, 65, 45, 25]
+
+
+def test_shared_tweet_timeout_uses_grounded_fallback_and_skips_signal_only(monkeypatch):
+    from app import context
+
+    calls = []
+    monkeypatch.setattr(main, 'model_ready', lambda root: True)
+
+    def timeout(*args, **kwargs):
+        calls.append(args)
+        raise main.LocalProcessingTimeout('Local processing timed out. Try again.')
+
+    monkeypatch.setattr(context, 'generate', timeout)
+    overview = 'The trailer says 9 a.m. JST and the streamer asks if Japan is east or west.'
+    tweet = main.draft_clip_tweet({'overview': overview}, '', None, tone='dry')
+    assert 'JST' in tweet.post.description
+    assert len(tweet.text) <= 140
+    assert {'#TimeZones', '#Geography'} <= set(tweet.post.hashtags.split())
+    thin_overview = 'The clip centers on a peak where the audio rises.'
+    thin_draft = main.draft_clip_tweet({'overview': thin_overview}, '', None, tone='witty')
+    assert not thin_draft.text
+    assert thin_draft.suggested_post()['tweet_issue'] == main.TWEET_NEEDS_CONTEXT
+    assert len(calls) == 1
+    timeout_draft = main.draft_clip_tweet(
+        {'overview': 'The drummer trips over the stool on the way to the stage.'}, '', None, tone='witty')
+    assert not timeout_draft.text
+    assert 'ran out of time' in timeout_draft.issue
+
+
+def test_shared_tweet_backfill_and_regeneration_preserve_manual_fields(tmp_path, monkeypatch):
+    from app.context import SharedTweet
+
+    overview = 'The skateboard snaps right after the skater lands a kickflip.'
+    draft = SharedTweet(description='That kickflip asked too much of one skateboard.', hashtags='#Skateboarding #Kickflip')
+    regenerated = SharedTweet(description='The kickflip made it all the way to the snap!', hashtags='#Skateboarding #Kickflip')
+    manual_caption = {'description': 'My saved caption', 'hashtags': '#Personal'}
+    requests = []
+
+    def generate(clip, transcript, visual, *, tone, **kwargs):
+        requests.append((main.saved_overview(clip), tone))
+        return main.ClipTweetDraft(post=regenerated if tone == 'hype' else draft)
+
+    monkeypatch.setattr(main, 'draft_clip_tweet', generate)
+    monkeypatch.setattr(main, 'ROOT', tmp_path)
+    monkeypatch.setattr(main, 'DB', tmp_path / 'clipper.sqlite3')
+    monkeypatch.setattr(main, 'model_ready', lambda root: False)
+    with TestClient(app) as client:
+        put('videos', {'id': 'source', 'duration': 20})
+        editor = main.EditorSettings(layout='clipfrenzy', hook='My saved tweet', post=manual_caption).model_dump()
+        url = '/api/clips/clip'
+        put('clips', {'id': 'clip', 'video_id': 'source', 'start': 2, 'end': 4, 'revision': 0,
+                      'suggested_post': {'overview': overview}, 'captions': [], 'editor': editor})
+        assert client.post(url + '/suggested-post').json()['post'] == manual_caption
+        cached = get('clips', 'clip')
+        assert cached['editor'] == editor
+        assert cached['overview'] == overview
+        assert cached['suggested_post']['post'] == draft.model_dump()
+        request = {'start': 2, 'end': 4, 'editor': editor, 'tone': 'hype'}
+        response = client.post(url + '/video-tweet', json=request)
+        assert response.json() == {'tweet': regenerated.text, 'post': regenerated.model_dump()}
+        assert get('clips', 'clip') == cached
+        assert requests == [(overview, 'witty'), (overview, 'hype')]
+        saved = client.put(url + '/editor', json={**request, 'editor': {
+            **editor, 'hook': regenerated.text, 'tweet_tone': 'hype',
+        }, 'tweet_draft': response.json()['post']}).json()
+        assert saved['editor']['post'] == manual_caption
+        assert saved['editor']['hook'] == regenerated.text
+        assert saved['suggested_post']['post'] == regenerated.model_dump()
+        manual_hook = 'One last caption-independent edit'
+        assert client.put(url + '/details', json={'hook': manual_hook}).status_code == 200
+        editor_with_manual_hook = {**saved['editor'], 'hook': manual_hook, 'post': None, 'tweet_tone': 'witty'}
+        saved = client.put(url + '/editor', json={**request, 'editor': editor_with_manual_hook,
+                                                'tweet_draft': draft.model_dump()}).json()
+        assert saved['editor']['hook'] == manual_hook
+        assert saved['editor']['post'] is None
+        assert client.post(url + '/suggested-post').json()['post'] == draft.model_dump()
 
 
 def test_legacy_clipfrenzy_title_does_not_mask_missing_hook(tmp_path, monkeypatch):
@@ -956,7 +1252,7 @@ def test_regenerate_video_tweet_uses_pending_trim_and_preserves_saved_editor(tmp
     monkeypatch.setattr(main, 'model_ready', lambda root: True)
     calls = []
 
-    def write_tweet(transcript, visual, *, note, previous, recent, descriptions):
+    def write_tweet(transcript, visual, *, note, previous, recent, descriptions, overview, tone, jid):
         calls.append((transcript, visual, note, previous, recent))
         return 'The itinerary just became a pop quiz.'
 

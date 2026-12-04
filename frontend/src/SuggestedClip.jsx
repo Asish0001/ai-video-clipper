@@ -66,17 +66,21 @@ export default function SuggestedClip({
   const branded = clip.editor?.layout === 'clipfrenzy';
   const hook = clip.editor?.hook?.trim();
   const needsHook = branded && !hook;
+  const tweetIssue = draft?.tweet_issue ?? clip.suggested_post?.tweet_issue;
   const editingTweet = tweetDraft !== null;
   const emptyTweet = editingTweet && !tweetDraft.trim();
   const manualPost = clip.editor?.post;
   const post = manualPost ?? draft?.post ?? clip.suggested_post?.post;
   const postText = formatPostText(post);
   const complete = Boolean(post?.description?.trim() && post?.hashtags?.trim());
-  const needsBackfill = !manualPost && !complete && !draft?.version && draftResponse?.revision !== clip.revision;
+  const overview = clip.overview ?? draft?.overview ?? '';
+  const canBackfillTweet = branded && overview.trim() && clip.suggested_post?.kind !== 'shared_tweet';
+  const needsBackfill = draftResponse?.revision !== clip.revision &&
+    (canBackfillTweet || (!manualPost && !complete && !draft?.version));
+  const draftingBeforePreview = canBackfillTweet && (needsBackfill || draftPending);
   const draftStatus = manualPost ? 'ready' : draft?.status ?? 'needs_note';
   const title = clip.title || (!branded && draft?.title) ||
     (clip.score === null ? 'Manual clip' : label || 'Suggested clip') + ' ' + (index + 1);
-  const overview = clip.overview ?? draft?.overview ?? '';
   const mediaVersion = [clip.revision, sourceRevision, clip.editor?.layout === 'clipfrenzy' ? avatarId : null].join(':');
   const mediaPath = asset => `/api/clips/${clip.id}/card-media/${asset}?v=${encodeURIComponent(mediaVersion)}`;
   const tweetPreview = editingTweet ? `/api/clips/${clip.id}/tweet-preview?` +
@@ -102,9 +106,9 @@ export default function SuggestedClip({
     const revision = clip.revision;
     setDraftPending(true);
     const request = api('/clips/' + clip.id + '/suggested-post', options)
-      .then(result => {
+      .then(async result => {
         setDraftResponse({revision, result});
-        refresh();
+        await refresh();
         return result;
       })
       .catch(() => {
@@ -183,7 +187,7 @@ export default function SuggestedClip({
   return <article ref={card} className={'result-card' + (selected ? ' result-selected' : '')}
     aria-labelledby={'title-' + clip.id}>
     <div className="result-preview">
-      {sourceReady ? <ClipPlayer key={mediaVersion} path={mediaPath} ready={nearby}
+      {sourceReady ? <ClipPlayer key={mediaVersion} path={mediaPath} ready={nearby && !draftingBeforePreview}
         onPlay={onPlay} tweetPreview={tweetPreview}/> :
         <div className="result-player result-unavailable">Source unavailable</div>}
       <div className="review-actions" role="group" aria-label="Clip review">
@@ -209,8 +213,9 @@ export default function SuggestedClip({
         <div><dt>Source</dt><dd>{formatTime(clip.start)} – {formatTime(clip.end)}</dd></div>
         <div><dt>Duration</dt><dd>{durationLabel}</dd></div>
         <div><dt>Review</dt><dd>{reviewLabels[clip.review_status]}</dd></div>
-        {needsHook && <div><dt>Hook</dt><dd>Needs editing</dd></div>}
+        {needsHook && <div><dt>On-video tweet</dt><dd>Needs editing</dd></div>}
       </dl>
+      {needsHook && tweetIssue && !editingTweet && <p className="hint">{tweetIssue}</p>}
       {details ? <form className="result-detail-form" onSubmit={saveDetails}>
         <label>Gallery title
           <input required maxLength={140} value={details.title} disabled={busy}
@@ -229,6 +234,7 @@ export default function SuggestedClip({
       {editingTweet && <form className="result-tweet-form" onSubmit={saveTweet}>
         <label>On-video tweet
           <textarea autoFocus required rows={2} maxLength={140} value={tweetDraft} disabled={busy || savingTweet}
+            placeholder={tweetIssue}
             onChange={event => setTweetDraft(event.target.value)}/>
         </label>
         <div className="result-actions">
@@ -244,7 +250,7 @@ export default function SuggestedClip({
             draftStatus === 'failed' ? 'The draft could not be generated.' : 'Add context in Prepare TikTok post.'}</p>}
         <div className="result-actions">
           <button type="button" className="result-copy" disabled={!postText} onClick={copyPost}>Copy post text</button>
-          <button type="button" disabled={busy || editingTweet} onClick={onEdit}>Edit clip</button>
+          <button type="button" disabled={busy || editingTweet || draftingBeforePreview} onClick={onEdit}>Edit clip</button>
           {branded && !editingTweet && <button type="button" disabled={busy || selected} onClick={() => {
             setTweetError('');
             setTweetDraft(hook || '');
@@ -256,6 +262,7 @@ export default function SuggestedClip({
       </div>
     </div>
     {preparingPost && <PrepareTikTokPost clipId={clip.id} mediaRevision={mediaVersion} title={title} postText={postText}
+      needsHook={needsHook}
       sourceReady={sourceReady} api={api} refresh={refresh}
       draftStatus={draftStatus} draftPending={draftPending} onDraft={requestDraft}
       onClose={() => setPreparingPost(false)}
