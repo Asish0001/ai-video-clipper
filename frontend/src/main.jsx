@@ -146,6 +146,8 @@ function App() {
   const workspaceRequests = useRef({started: 0, applied: 0});
   const video = data.videos.find(v => v.id === vid);
   const clips = data.clips.filter(c => c.video_id === vid);
+  const hasMissingTweets = clips.some(c =>
+    c.editor?.layout === 'clipfrenzy' && !c.editor.hook?.trim() && !c.hook_edited);
   const queue = clips.filter(c => c.review_status !== 'kept').sort((a, b) => reviewPosition(a) - reviewPosition(b));
   const savedClips = clips.filter(c => c.review_status === 'kept');
   const current = clipView === 'queue' ? queue[0] : savedClips.find(c => c.id === savedId) ?? savedClips[0];
@@ -216,6 +218,17 @@ function App() {
     try {await work(); await refresh();}
     catch (e) {setError(e.message);}
     finally {setBusy(false);}
+  }
+
+  function retryMissingTweets() {
+    setReviewNotice('');
+    setReviewError('');
+    return action(async () => {
+      const {filled, remaining} = await api(videoPath + '/retry-missing-tweets');
+      const saved = filled === 1 ? 'Filled 1 missing tweet.' : `Filled ${filled} missing tweets.`;
+      const pending = remaining === 1 ? ' 1 clip still needs editing.' : ` ${remaining} clips still need editing.`;
+      setReviewNotice(filled || remaining ? saved + (remaining ? pending : '') : 'No missing tweets to retry.');
+    });
   }
 
   async function reviewClip(decision, details, hook) {
@@ -455,13 +468,18 @@ function App() {
         <h2 id="clip-workspace-heading" ref={queueHeading} tabIndex={-1}>
           {clipView === 'queue' ? 'Review queue' : 'Saved clips'}
         </h2>
-        <button disabled={!sourceReady || busy || reviewing} onClick={() => action(async () => {
-          const edit = editorRef.current?.pendingEdits();
-          if (edit) await api('/clips/' + clip.id + '/editor', edit, 'PUT');
-          const result = await api(videoPath + '/clips', {start: 0, end: Math.min(30, video.duration)});
-          setClipView('queue');
-          setCid(queue.length ? '' : result.id);
-        })}>Manual clip</button>
+        <div className="editor-buttons">
+          <button type="button" disabled={!hasMissingTweets || busy || reviewing || Boolean(clip)}
+            title={clip ? 'Close the clip editor before retrying missing tweets.' : undefined}
+            onClick={retryMissingTweets}>Retry missing tweets</button>
+          <button disabled={!sourceReady || busy || reviewing} onClick={() => action(async () => {
+            const edit = editorRef.current?.pendingEdits();
+            if (edit) await api('/clips/' + clip.id + '/editor', edit, 'PUT');
+            const result = await api(videoPath + '/clips', {start: 0, end: Math.min(30, video.duration)});
+            setClipView('queue');
+            setCid(queue.length ? '' : result.id);
+          })}>Manual clip</button>
+        </div>
       </div>
       <div className="editor-buttons clip-views" role="group" aria-label="Clip views">
         <button type="button" aria-pressed={clipView === 'queue'} disabled={busy || reviewing}

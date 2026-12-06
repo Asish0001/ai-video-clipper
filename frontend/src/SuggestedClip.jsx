@@ -67,6 +67,7 @@ export default function SuggestedClip({
   const hook = clip.editor?.hook?.trim();
   const needsHook = branded && !hook;
   const tweetIssue = draft?.tweet_issue ?? clip.suggested_post?.tweet_issue;
+  const tweetCue = draft?.tweet_cue ?? clip.suggested_post?.tweet_cue;
   const editingTweet = tweetDraft !== null;
   const emptyTweet = editingTweet && !tweetDraft.trim();
   const manualPost = clip.editor?.post;
@@ -216,6 +217,7 @@ export default function SuggestedClip({
         {needsHook && <div><dt>On-video tweet</dt><dd>Needs editing</dd></div>}
       </dl>
       {needsHook && tweetIssue && !editingTweet && <p className="hint">{tweetIssue}</p>}
+      {needsHook && tweetCue && <p className="hint">Caption cue <q>{tweetCue}</q></p>}
       {details ? <form className="result-detail-form" onSubmit={saveDetails}>
         <label>Gallery title
           <input required maxLength={140} value={details.title} disabled={busy}

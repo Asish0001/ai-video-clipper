@@ -463,12 +463,13 @@ def test_generation_changes_order_with_clip_type(tmp_path, monkeypatch):
 
     monkeypatch.setattr(main, 'describe_clip', draft)
 
-    def write_tweet(transcript, visual, *, note, previous, recent, descriptions, overview, tone, jid):
+    def write_tweet(transcript, visual, *, note, previous, recent, descriptions, overview, tone, jid, time_limit):
         from app.context import SharedTweet
 
         assert 'Sample moment' in descriptions
         assert overview == 'The clip captures a distinct event.'
         assert tone == 'hype'
+        assert time_limit == 15
         if recent:
             assert len(recent) == 1
         if 'prank' in transcript:
@@ -1017,14 +1018,18 @@ def test_backfill_saved_tweet_and_block_empty_clipfrenzy_exports(tmp_path, monke
 
 @pytest.mark.parametrize('count', [1, 30])
 def test_generation_drafts_every_clip_without_reusing_reactions(tmp_path, monkeypatch, count):
+    from app import context
+
     root = tmp_path / 'workspace'
     monkeypatch.setattr(main, 'ROOT', root)
     monkeypatch.setattr(main, 'DB', root / 'clipper.sqlite3')
     monkeypatch.setattr(main, 'model_ready', lambda root: False)
+    monkeypatch.setattr(context, 'random', lambda: .8)
     observed = []
     draft = main.draft_clip_tweet
 
     def draft_reaction(clip, transcript, visual, **kwargs):
+        assert kwargs['automatic'] is True
         observed.append(transcript)
         return draft(clip, transcript, visual, **kwargs)
 
@@ -1044,9 +1049,38 @@ def test_generation_drafts_every_clip_without_reusing_reactions(tmp_path, monkey
         clips = [clip for clip in all_rows('clips') if clip['job_id'] == job['id']]
         assert len(observed) == len(clips) == count
         assert [clip['editor']['hook'] for clip in clips if clip['editor']['hook']] == [
-            'Would ducking really keep anyone from spotting you?\n#Stealth #Ducking']
+            'Sometimes stealth is just ducking with a lot of confidence.\n#Stealth']
         assert all(clip['editor']['tweet_tone'] == 'witty' for clip in clips)
         assert all('ducking' not in clip['gallery_title'].lower() for clip in clips)
+
+
+def test_automatic_tweets_use_fallback_first_and_report_model_timeout(monkeypatch):
+    from app import context
+
+    monkeypatch.setattr(main, 'model_ready', lambda root: True)
+    monkeypatch.setattr(context, 'random', lambda: .8)
+    calls = []
+
+    def timeout(*args, **kwargs):
+        calls.append(kwargs['time_limit'])
+        raise main.LocalProcessingTimeout('Timed out')
+
+    monkeypatch.setattr(main, 'generate_video_tweet', timeout)
+    draft = main.draft_clip_tweet({}, 'I just dropped my controller.', None, tone='witty', automatic=True)
+    assert draft.text == 'A controller always seems to find the floor eventually.\n#Controller'
+    assert calls == []
+
+    cue = 'The drummer trips over the stool on the way to the stage.'
+    draft = main.draft_clip_tweet({}, cue, None, tone='witty', automatic=True)
+    assert calls == [15]
+    assert not draft.text
+    assert 'ran out of time' in draft.suggested_post()['tweet_issue']
+    assert draft.suggested_post()['tweet_cue'] == cue
+
+    thin = main.draft_clip_tweet({}, 'Oh. Yeah, okay. Wow.', None, tone='witty', automatic=True)
+    assert thin.issue == main.TWEET_NEEDS_CONTEXT
+    assert 'tweet_cue' not in thin.suggested_post()
+    assert calls == [15]
 
 
 def test_shared_tweet_uses_overview_and_one_deadline_for_retries(tmp_path, monkeypatch):
@@ -1055,6 +1089,7 @@ def test_shared_tweet_uses_overview_and_one_deadline_for_retries(tmp_path, monke
     overview = 'The skateboard snaps right after the skater lands a kickflip.'
     dialogue = 'That was the last chance to try.'
     monkeypatch.setattr(main, 'model_ready', lambda root: True)
+    monkeypatch.setattr(context, 'random', lambda: .1)
     monkeypatch.setattr(main, 'ROOT', tmp_path)
     now = [0]
     budgets = []
@@ -1091,6 +1126,7 @@ def test_shared_tweet_timeout_uses_grounded_fallback_and_skips_signal_only(monke
 
     calls = []
     monkeypatch.setattr(main, 'model_ready', lambda root: True)
+    monkeypatch.setattr(context, 'random', lambda: .1)
 
     def timeout(*args, **kwargs):
         calls.append(args)
@@ -1111,6 +1147,138 @@ def test_shared_tweet_timeout_uses_grounded_fallback_and_skips_signal_only(monke
         {'overview': 'The drummer trips over the stool on the way to the stage.'}, '', None, tone='witty')
     assert not timeout_draft.text
     assert 'ran out of time' in timeout_draft.issue
+
+
+@pytest.mark.parametrize('source', ['caption', 'saved note'])
+def test_shared_tweet_can_fall_back_from_one_clear_line(monkeypatch, source):
+    from app import context
+
+    cue = 'I just dropped my controller.'
+    clip = {'overview': 'The clip includes the line “I just dropped my controller.”'}
+    transcript = cue + '\nThe other screen shows Fortnite.'
+    if source == 'saved note':
+        clip['overview'] = 'The speaker seems surprised and reacts.'
+        clip['editor'] = {'note': cue}
+        transcript = ''
+    monkeypatch.setattr(main, 'model_ready', lambda root: True)
+    monkeypatch.setattr(context, 'random', lambda: .1)
+
+    def unusable_draft(root, run, jid, prompt, schema, **kwargs):
+        evidence = json.loads(prompt.split('\n', 1)[1])
+        assert evidence['clip_overview'] == ''
+        assert cue in evidence['excerpt'] or cue in evidence['scene_note']
+        return schema(tweet=cue, topics=['Controller'])
+
+    monkeypatch.setattr(context, 'generate', unusable_draft)
+    result = main.draft_clip_tweet(clip, transcript, None, tone='witty')
+    assert result.text == 'A controller always seems to find the floor eventually.\n#Controller'
+
+
+def test_shared_tweet_asks_for_a_topic_and_rejects_generic_filler(monkeypatch):
+    from app import context
+
+    monkeypatch.setattr(main, 'model_ready', lambda root: True)
+    monkeypatch.setattr(context, 'random', lambda: .8)
+    overview = 'The speaker describes the heavy fog over the past few days.'
+    calls = []
+
+    def generate(root, run, jid, prompt, schema, **kwargs):
+        calls.append(schema)
+        if schema is context.VideoTweetReview:
+            assert 'The topic must be clear from the body alone.' in prompt
+            return schema(choice=1)
+        assert 'Make a broad observation about one topic in the clip.' in prompt
+        if len(calls) == 1:
+            return schema(tweet='Some days are just like that, I guess.', topics=['Fog'])
+        return schema(tweet='Fog makes familiar streets feel like a different place.', topics=['Fog'])
+
+    monkeypatch.setattr(context, 'generate', generate)
+    result = main.draft_clip_tweet({'overview': overview}, '', None, tone='witty')
+    assert calls == [context.OverviewReaction, context.OverviewReaction, context.VideoTweetReview]
+    assert result.text == 'Fog makes familiar streets feel like a different place.\n#Fog'
+
+
+@pytest.mark.parametrize(('draw', 'tags'), [(.199, '#Christmas #Emotes'), (.2, '#Christmas'), (.99, '#Christmas')])
+def test_shared_tweet_selects_tag_count_and_caps_emojis(monkeypatch, draw, tags):
+    from app import context
+
+    monkeypatch.setattr(context, 'random', lambda: draw)
+    post = context.shared_tweet(
+        'The emotes were ready for Christmas before the streamer 😂🤣😂🤣',
+        'The streamer reacts to the Christmas emotes.')
+    assert post.hashtags == tags
+    assert post.description.endswith('😂🤣😂')
+    assert len(post.text) <= 140
+
+
+def test_shared_tweet_excludes_talk_from_suggested_and_automatic_tags(monkeypatch):
+    from app import context
+
+    monkeypatch.setattr(context, 'random', lambda: .1)
+    overview = 'The AI streamer explains how they talk to chat.'
+    body = 'Even the AI streamer clocks in to talk to chat.'
+    for suggestions in ((), ('#tAlK',)):
+        post = context.shared_tweet(body, overview, suggested_tags=suggestions)
+        assert post.hashtags.split()[0] == '#AIStreamer'
+        assert '#talk' not in post.hashtags.casefold().split()
+
+
+def test_tweet_moment_keeps_the_following_caption_when_dialogue_spans_cues():
+    from app.context import tweet_moment
+
+    overview = 'The speaker suggested a walk with Lacey. The screen shows a talking face.'
+    transcript = 'They go over the weekend schedule.\nI tried telling Lacey, I’m like,\nDo you want to go for a walk?\nHe said he was good.\nThey discuss next week.'
+    moment, excerpt = tweet_moment(overview, '', transcript)
+    assert moment == 'The speaker suggested a walk with Lacey.'
+    assert 'He said he was good.' in excerpt
+    assert 'They discuss next week.' not in excerpt
+
+
+def test_tweet_editing_cue_prefers_a_sentence_supported_by_the_overview():
+    from app.context import tweet_moment
+
+    overview = 'An old clip prompts the streamer to roast his own look. He also says he tried calling an old friend.'
+    transcript = 'I was so ugly.\nStay over. No don’t on this dream of the year\nThanks, man. I tried calling him.'
+    assert tweet_moment(overview, '', transcript, cue_only=True)[1] == 'I tried calling him.'
+
+
+def test_retry_missing_tweets_uses_fallback_and_preserves_manual_fields(tmp_path, monkeypatch):
+    from app import context
+
+    monkeypatch.setattr(main, 'ROOT', tmp_path)
+    monkeypatch.setattr(main, 'DB', tmp_path / 'clipper.sqlite3')
+    monkeypatch.setattr(context, 'random', lambda: .8)
+
+    def unexpected_model(*args, **kwargs):
+        pytest.fail('Retry missing tweets must use the fallback only')
+
+    monkeypatch.setattr(main, 'model_ready', unexpected_model)
+    manual_post = {'description': 'My caption', 'hashtags': '#Manual'}
+    editor = main.EditorSettings(layout='clipfrenzy', post=manual_post).model_dump()
+    base = {'video_id': 'source', 'start': 0, 'end': 5, 'revision': 2, 'editor': editor,
+            'captions': [{'start': 0, 'end': 2, 'text': 'I just dropped my controller.'}]}
+    with TestClient(app) as client:
+        put('videos', {'id': 'source'})
+        put('clips', {**base, 'id': 'failed', 'review_status': 'skipped',
+                      'suggested_post': main.ClipTweetDraft(issue='Earlier failure').suggested_post()})
+        untouched = [
+            put('clips', {**base, 'id': 'manual', 'editor': {**editor, 'hook': 'I wrote this tweet.'}}),
+            put('clips', {**base, 'id': 'cleared', 'hook_edited': True, 'review_status': 'kept'}),
+            put('clips', {**base, 'id': 'thin', 'captions': []}),
+            put('clips', {**base, 'id': 'other-source', 'video_id': 'elsewhere'}),
+            put('clips', {**base, 'id': 'other-layout', 'editor': {**editor, 'layout': 'full'}}),
+        ]
+        url = '/api/videos/source/retry-missing-tweets'
+        assert client.post(url).json() == {'filled': 1, 'remaining': 1}
+        updated = get('clips', 'failed')
+        body = 'A controller always seems to find the floor eventually.'
+        assert updated['editor']['hook'] == body + '\n#Controller'
+        assert updated['editor']['post'] == manual_post
+        assert updated['suggested_post']['post'] == {'description': body, 'hashtags': '#Controller'}
+        assert updated['revision'] == 3 and updated['review_status'] == 'skipped'
+        assert client.post(url).json() == {'filled': 0, 'remaining': 1}
+        assert get('clips', 'failed') == updated
+        assert [get('clips', clip['id']) for clip in untouched] == untouched
 
 
 def test_shared_tweet_backfill_and_regeneration_preserve_manual_fields(tmp_path, monkeypatch):
@@ -1247,14 +1415,15 @@ def test_regenerate_video_tweet_uses_pending_trim_and_preserves_saved_editor(tmp
     saved_track = [{'start': 2, 'end': 3, 'text': 'Already saved'}]
     put('videos', {'id': 'source', 'duration': 20, 'path': 'sources/source', 'local': False})
     put('clips', {'id': 'clip', 'video_id': 'source', 'start': 2, 'end': 4, 'revision': 0,
+                  'overview': 'The saved clip is about an old road trip.',
                   'captions': [{'start': 0, 'end': 1, 'text': 'Already saved'}],
                   'source_captions': saved_track, 'editor': editor, 'visual_context': {'screen_text': 'stale'}})
     monkeypatch.setattr(main, 'model_ready', lambda root: True)
     calls = []
 
     def write_tweet(transcript, visual, *, note, previous, recent, descriptions, overview, tone, jid):
-        calls.append((transcript, visual, note, previous, recent))
-        return 'The itinerary just became a pop quiz.'
+        calls.append((transcript, visual, note, previous, recent, overview))
+        return main.SharedTweet(description='The itinerary just became a pop quiz.', hashtags='#TripPoster')
 
     monkeypatch.setattr(main, 'generate_video_tweet', write_tweet)
     with TestClient(app) as client:
@@ -1267,10 +1436,13 @@ def test_regenerate_video_tweet_uses_pending_trim_and_preserves_saved_editor(tmp
                    ]}
         response = client.post('/api/clips/clip/video-tweet', json=pending)
         assert response.status_code == 200, response.text
-        assert response.json() == {'tweet': 'The itinerary just became a pop quiz.'}
-        assert calls == [('First line\nLast line', None, 'Reads the trip poster', 'My saved edit', [])]
+        assert response.json() == {'tweet': 'The itinerary just became a pop quiz.\n#TripPoster',
+                                   'post': {'description': 'The itinerary just became a pop quiz.',
+                                            'hashtags': '#TripPoster'}}
+        assert calls == [('First line\nLast line', None, 'Reads the trip poster', 'My saved edit', (), '')]
         clip = get('clips', 'clip')
         assert clip['editor'] == editor and clip['source_captions'] == saved_track
+        assert clip['overview'] == 'The saved clip is about an old road trip.'
         assert all_rows('jobs') == jobs_before
 
 

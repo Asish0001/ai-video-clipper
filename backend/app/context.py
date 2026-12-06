@@ -3,9 +3,11 @@ from difflib import SequenceMatcher
 import json
 import os
 from pathlib import Path
+from random import random
 import re
 import shutil
 from tempfile import NamedTemporaryFile
+from textwrap import shorten
 from typing import Literal
 import unicodedata
 
@@ -15,19 +17,22 @@ from pydantic import BaseModel, Field, model_validator
 MODEL = 'Qwen3-4B-Instruct-2507-Q4_K_M.gguf'
 TYPE_LABELS = {'best': 'Best moments', 'funny': 'Funny reactions', 'gameplay': 'Gameplay highlights'}
 TAGS = re.compile(r'#[^\W_][\w]{1,29}', re.UNICODE)
+TWEET_EMOJI = re.compile(r'[\U0001f300-\U0001faff\u2600-\u27bf]')
+REACTION_EMOJIS = '😂🤣😅😳🔥'
 TweetTone = Literal['witty', 'dry', 'hype', 'jealous', 'straightforward']
 TWEET_TONES = {
-    'witty': 'Witty. Make one quick, clever observation about what happens.',
+    'witty': 'Witty. Make a clever observation about the topic.',
     'dry': 'Dry/Sarcastic. Use understated irony and a deadpan delivery.',
-    'hype': 'Hype. Sound excited about the specific payoff.',
-    'jealous': 'Playfully Jealous. Sound amused that you missed out or wish you could pull it off.',
-    'straightforward': 'Straightforward. Use a clear, direct viewer reaction.',
+    'hype': 'Hype. Bring energy to the topic without exaggerating what happened.',
+    'jealous': 'Playfully Jealous. Find something about the topic to envy in good fun.',
+    'straightforward': 'Straightforward. Use plain, direct language.',
 }
 
 
 class SharedTweet(BaseModel):
     description: str = Field(min_length=1, max_length=140, pattern=r'^[^#\r\n]+$')
-    hashtags: str = Field(pattern=r'^#[A-Za-z][A-Za-z0-9]{1,29}( #[A-Za-z][A-Za-z0-9]{1,29}){1,2}$')
+    # Three tags remain readable for drafts created with the earlier format.
+    hashtags: str = Field(pattern=r'^#[A-Za-z][A-Za-z0-9]{1,29}( #[A-Za-z][A-Za-z0-9]{1,29}){0,2}$')
 
     @property
     def text(self):
@@ -37,7 +42,7 @@ class SharedTweet(BaseModel):
     def valid_text(self):
         tags = self.hashtags.casefold().split()
         if len(self.text) > 140 or len(set(tags)) != len(tags):
-            raise ValueError('Use two or three distinct hashtags and at most 140 characters.')
+            raise ValueError('Use distinct hashtags and at most 140 characters.')
         return self
 
 
@@ -143,7 +148,20 @@ def grounded_hashtags(text):
 
 
 def shared_tweet(line, overview, note='', transcript='', suggested_tags=()):
-    evidence = f'{overview} {note} {transcript}'
+    emoji_count = 0
+
+    def keep_emoji(match):
+        nonlocal emoji_count
+        emoji = match[0]
+        if emoji not in REACTION_EMOJIS or emoji_count >= 3:
+            return ''
+        emoji_count += 1
+        return emoji
+
+    line = ' '.join(TWEET_EMOJI.sub(keep_emoji, line).replace('\ufe0f', '').replace('\u200d', '').split())
+    body_terms = tweet_anchors(line)
+    cues = re.split(r'(?<=[.!?])\s+|\n+', '\n'.join((overview, note, transcript)))
+    evidence = ' '.join(cue for cue in cues if body_terms.intersection(tweet_anchors(cue)))
     words = ' '.join(tweet_words(evidence))
     topics = (
         ('#TimeZones', r'\b(?:time zones?|jst|utc|gmt)\b'),
@@ -157,8 +175,25 @@ def shared_tweet(line, overview, note='', transcript='', suggested_tags=()):
         ('#Alarms', r'\balarm\b'),
         ('#Stealth', r"\b(?:ducking|crouching)\b.*\b(?:see|spot|notice)\b"),
         ('#Wayfinding', r'\b(?:terminal|station|hallway)\b.*\b(?:map|where|back here)\b'),
+        ('#GearShift', r'\b(?:shifter|use the shift|first gear|second gear)\b'),
+        ('#Driving', r'\b(?:shifter|first gear|second gear|spin out)\b'),
+        ('#Eggnog', r'\beggnog\b'),
+        ('#Vlog', r'\b(?:vlog|mini vlog)\b'),
+        ('#Christmas', r'\bchristmas\b'),
+        ('#Emotes', r'\bemotes?\b'),
+        ('#YouTube', r'\byoutube\b'),
+        ('#Audience', r'\b(?:average viewer|audience demographic|age demographic)\b'),
+        ('#Friendship', r'\b(?:old friend|miss(?:es)? (?:you|him|her|them))\b'),
+        ('#AIStreamer', r'\bai\b.*\b(?:streams?|streaming|streamer|chat)\b|\b(?:streams?|streaming|streamer|chat)\b.*\bai\b'),
+        ('#Earthquakes', r'\bearthquakes?\b'),
+        ('#Fog', r'\bfog\b'),
+        ('#Walking', r'\b(?:walk|walking|walks)\b'),
     )
-    tags = [*grounded_hashtags(evidence), *(tag for tag, rule in topics if re.search(rule, words))]
+    known_tags = [*grounded_hashtags(evidence), *(tag for tag, rule in topics if re.search(rule, words))]
+    # Prefer tags about the subject of the tweet.
+    body_words = ' '.join(tweet_words(line))
+    body_tags = {*grounded_hashtags(line), *(tag for tag, rule in topics if re.search(rule, body_words))}
+    tags = sorted(known_tags, key=lambda tag: tag not in body_tags)
     evidence_terms = {word.rstrip('s') for word in words.split()}
     for tag in suggested_tags:
         topic = tag.strip().lstrip('#')
@@ -168,28 +203,29 @@ def shared_tweet(line, overview, note='', transcript='', suggested_tags=()):
                 and not terms <= {'clip', 'stream', 'streamer', 'video', 'reaction', 'moment', 'fyp', 'viral', 'trending'}):
             tags.append('#' + topic)
     covered = ' '.join(tag.casefold() for tag in tags)
-    primary = tweet_anchors(f'{overview} {note}')
-    line_words = tweet_anchors(line)
+    evidence_anchors = tweet_anchors(evidence)
     # For subjects outside the tag vocabulary, use words shared with the evidence.
-    for source in (f'{overview} {note}', line):
+    for source in (evidence, line):
         for word in re.findall(r'\b[A-Za-z][A-Za-z0-9]{2,19}\b', source):
             term = word.casefold()
-            if (term in line_words and term in (primary or tweet_anchors(transcript))
+            if (term in body_terms and term in evidence_anchors
                     and term not in covered
-                    and term not in {'clip', 'includes', 'think', 'wouldve', 'talked', 'testing', 'trying', 'spotting'}):
+                    and term not in {'clip', 'includes', 'think', 'wouldve', 'talk', 'talked', 'testing', 'trying', 'spotting'}):
                 tags.append('#' + (word if word.isupper() else word.capitalize()))
                 covered += ' ' + term
     distinct = {}
     for tag in tags:
-        if re.fullmatch(r'#[A-Za-z][A-Za-z0-9]{1,29}', tag):
-            distinct.setdefault(tag.casefold(), tag)
+        key = tag.casefold()
+        if key != '#talk' and re.fullmatch(r'#[A-Za-z][A-Za-z0-9]{1,29}', tag):
+            distinct.setdefault(key, tag)
     fitting = []
+    limit = 2 if random() < .2 else 1
     for tag in distinct.values():
         if len(line) + sum(len(value) + 1 for value in (*fitting, tag)) <= 140:
             fitting.append(tag)
-        if len(fitting) == 3:
+        if len(fitting) == limit:
             break
-    if len(fitting) >= 2:
+    if fitting:
         return SharedTweet(description=line, hashtags=' '.join(fitting))
 
 
@@ -237,6 +273,9 @@ VIDEO_TWEET_VOICE = (
     'Avoid summaries, headlines, stock reactions, copied dialogue, and forced jokes, slang, or emojis.'
 )
 TWEET_YEAR = re.compile(r'\b(?:19|20)\d{2}\b')
+OVERVIEW_FILLER = set('speaker speaks reacts reacting response talking describes shows shown visible motion movement '
+                      'face footage reveals indicates expresses mentions saying displayed screen text camera '
+                      'appears seems confused confusion surprised surprise delighted excited excitement disbelief'.split())
 
 
 def tweet_words(text):
@@ -245,10 +284,11 @@ def tweet_words(text):
 
 TWEET_COMMON_WORDS = set('''
     about actually after all also and any are ass back basically before been bro can could dead deadass
-    don even for from fuck fucking god got guys had has her him his how going have here into just know like
+    did does doing done don even for from fuck fucking god got guys had has her him his how going have here into just know like
     look made much man not now okay only out really right said some that the them then there they thing this
     thought time want were what when where vibes literally genuinely everyone anymore dude room something
-    bless clip event hello moment nah person scene serious video was way which who why will with world would yeah you your
+    bless clip event hello moment nah person scene serious someone video was way which who why will with world would yeah you your
+    better insane uh um whoa whoo wow
 '''.split())
 
 
@@ -257,49 +297,209 @@ def tweet_anchors(text):
             | {word.casefold() for word in re.findall(r'\b(?:[A-Z]{2,}|[0-9]{2,})\b', text)})
 
 
-def fallback_video_tweet(transcript, *, note='', previous='', recent=(), descriptions=(), overview='', tone='witty'):
-    # Without a model, require explicit evidence of both the action and why it stands out.
-    for evidence in (overview, note, transcript):
+def tweet_overview(overview):
+    overview = overview.strip()
+    if overview.casefold().startswith(('the clip centers on a peak', 'the clip includes the on-screen text',
+                                       'the clip includes the line')):
+        return ''
+    # Camera and OCR observations in an auto-written description rarely identify the moment.
+    moment = re.split(r'(?<=[.!?])\s+(?=(?:screen text|the screen|face detection|active motion)\b)',
+                      overview, maxsplit=1, flags=re.I)[0]
+    return moment if len(tweet_anchors(moment) - OVERVIEW_FILLER) >= 2 else ''
+
+
+# Require a recognizable subject in the evidence. Keep each line about that subject.
+TOPIC_TWEETS = (
+    (r'\bvlogs?\b', {
+        'witty': 'Every vlog has a blooper reel hiding in it.',
+        'dry': 'A vlog makes an ordinary day look remarkably organized.',
+        'hype': 'A good vlog can make the ordinary worth watching!',
+        'jealous': 'I wish my errands looked half as good in a vlog.',
+        'straightforward': 'A vlog gives everyday routines a little more attention.',
+    }),
+    (r'(?=.*\bchristmas\b)(?=.*\bemotes?\b)', {
+        'witty': 'Christmas emotes can put a Santa hat on any mood.',
+        'dry': 'Apparently even emotes need a Christmas wardrobe.',
+        'hype': 'Christmas emotes bring the holiday energy straight to chat!',
+        'jealous': 'I wish my Christmas mood came with its own emotes.',
+        'straightforward': 'Christmas emotes give chat an easy way to get festive.',
+    }),
+    (r'\beggnog\b', {
+        'witty': 'Eggnog is the one drink that sounds like homework.',
+        'dry': 'Eggnog does seem to require a brief orientation.',
+        'hype': 'Eggnog season brings a whole new set of questions!',
+        'jealous': 'I wish I understood eggnog season like everyone else.',
+        'straightforward': 'Eggnog can take some getting used to.',
+    }),
+    (r'\baverage viewer\b|\baudience demographics?\b', {
+        'witty': 'The average viewer sounds suspiciously like nobody in chat.',
+        'dry': 'The average viewer is a remarkably convenient person to invent.',
+        'hype': 'Figuring out your average viewer is a whole project!',
+        'jealous': 'I wish I could picture my average viewer that clearly.',
+        'straightforward': 'It can be hard to tell who your average viewer is.',
+    }),
+    (r"\b(?:the |a )?camera (?:got|caught) (?:me|him|her|them)\b", {
+        'witty': 'A camera has a talent for finding awkward timing.',
+        'dry': 'The camera tends to pick the least convenient moment.',
+        'hype': 'One camera angle can change the mood entirely!',
+        'jealous': 'I wish my camera had that kind of timing.',
+        'straightforward': 'The camera can make a small moment feel bigger.',
+    }),
+    (r'\b(?:how to use the|explain the) (?P<control>shifter|shift)\b', {
+        'witty': 'The {control} is where driving lessons start getting interesting.',
+        'dry': 'The {control} turns out to have a learning curve.',
+        'hype': 'Getting comfortable with the {control} is a real milestone!',
+        'jealous': 'I wish the {control} came that naturally to me.',
+        'straightforward': 'Learning to use the {control} takes a little practice.',
+    }),
+    (r'\b(?:first|second) gear\b.*\bspin out\b|\bspin out\b.*\b(?:first|second) gear\b', {
+        'witty': 'Picking a gear can feel like a whole strategy meeting.',
+        'dry': 'Choosing a gear sounds simple in the abstract.',
+        'hype': 'Getting the gear choice right makes driving click!',
+        'jealous': 'I wish choosing the right gear felt that intuitive.',
+        'straightforward': 'Picking the right gear can take some practice.',
+    }),
+    (r'\b(?:i|he|she|they) (?:just )?dropped (?:my|his|her|their|the) (?P<item>[a-z]{3,20})'
+     r'(?=[.!?]|$| (?:again|while|on)\b)', {
+        'witty': 'A {item} always seems to find the floor eventually.',
+        'dry': 'Apparently every {item} has a date with the floor.',
+        'hype': 'Keeping a {item} off the floor is an underrated skill!',
+        'jealous': 'I wish my {item} was better at dodging gravity.',
+        'straightforward': 'It is easy to lose your grip on a {item}.',
+    }),
+    (r'\b(?:watched|you watch) \d{2,4} channels\b', {
+        'witty': 'A few channels can turn into a whole evening.',
+        'dry': 'Watching channels adds up faster than it sounds.',
+        'hype': 'There are always more channels worth finding!',
+        'jealous': 'I wish I could keep track of that many channels.',
+        'straightforward': 'It is easy to watch more channels than you realize.',
+    }),
+    (r'\b(?:upload(?:ing)?|post(?:ing)?) two (?P<item>[a-z]{3,18}) videos?'
+     r' (?:monthly|a month|each month|every month)\b', {
+        'witty': 'A {item} video schedule is a hobby with deadlines.',
+        'dry': 'Keeping up with {item} videos sounds simple on paper.',
+        'hype': 'A regular {item} video schedule takes real commitment!',
+        'jealous': 'I wish I had a {item} video schedule that consistent.',
+        'straightforward': 'Making {item} videos regularly takes a bit of planning.',
+    }),
+    (r'\bmaze\b', {
+        'witty': 'A maze is basically a long argument with directions.',
+        'dry': 'A maze makes every wrong turn feel completely reasonable.',
+        'hype': 'A maze makes finding the way out feel like a win!',
+        'jealous': 'I wish I could find my way around a maze.',
+        'straightforward': 'A maze can make it hard to keep your bearings.',
+    }),
+    (r'\bcomments on (?P<item>[a-z]{3,20}) art\b', {
+        'witty': '{item} art gives people a whole other way to play.',
+        'dry': 'Apparently {item} art has its own approval process.',
+        'hype': '{item} art is a fun way to make the game yours!',
+        'jealous': 'I wish I could make my own {item} art.',
+        'straightforward': 'There is plenty of room for creativity in {item} art.',
+    }),
+    (r"\bai (?:streamer|streaming)\b|(?=.*\b(?:i'm|i am|he is|she is) an ai\b)(?=.*\b(?:chat|streams?)\b)", {
+        'witty': 'AI streaming is starting to feel like its own genre.',
+        'dry': 'AI streaming was bound to make chat even weirder.',
+        'hype': 'AI streaming opens up a whole new kind of live show!',
+        'jealous': 'I wish I could keep up with chat like an AI.',
+        'straightforward': 'AI streaming is another way to entertain a live audience.',
+    }),
+    (r'\bfog\b', {
+        'witty': 'Heavy fog gives ordinary days a disaster movie atmosphere.',
+        'dry': 'Fog is a surprisingly effective way to cancel the scenery.',
+        'hype': 'Fog can turn an ordinary view into a movie set!',
+        'jealous': 'I wish my window had that kind of foggy atmosphere.',
+        'straightforward': 'Fog can make a familiar place feel completely different.',
+    }),
+    (r'\b(?:suggest(?:ed|ing) a walk|go (?:out )?for a walk)\b', {
+        'witty': 'A walk sounds easy until the couch starts negotiating.',
+        'dry': 'A walk is always easiest while it is still theoretical.',
+        'hype': 'A simple walk can be the start of a good routine!',
+        'jealous': 'I wish getting out for a walk felt that effortless.',
+        'straightforward': 'A walk is a simple way to get moving.',
+    }),
+    (r'\b(?P<zone>jst|utc|gmt|est|pst|cet)\b', {
+        'witty': '{zone} is where a schedule starts feeling like homework.',
+        'dry': 'Apparently {zone} comes with a bonus geography lesson.',
+        'hype': 'Decoding a {zone} schedule is its own little adventure!',
+        'jealous': 'I wish converting from {zone} came naturally to me.',
+        'straightforward': '{zone} can take a little extra thought when scheduling.',
+    }),
+    (r'\bkickflip\b', {
+        'witty': 'A kickflip is a short lesson in trusting your skateboard.',
+        'dry': 'A kickflip looks simple right up until you try one.',
+        'hype': 'Getting a kickflip right is worth getting excited about!',
+        'jealous': 'I wish I could make a kickflip look that easy.',
+        'straightforward': 'A kickflip takes a lot of timing and practice.',
+    }),
+    (r"\b(?P<move>ducking|crouching)(?: down)? so (?:he|she|they) (?:don't|doesn't|can't|won't) (?:see|know|notice|spot)\b", {
+        'witty': 'Sometimes stealth is just {move} with a lot of confidence.',
+        'dry': 'Apparently {move} counts as an entire stealth plan.',
+        'hype': 'A little {move} can do wonders for your stealth game!',
+        'jealous': 'I wish {move} looked that convincing when I tried.',
+        'straightforward': 'A little {move} can help you stay out of sight.',
+    }),
+    (r"\balarm\b(?:\W+\w+){0,70}\W+(?:gotta|going to|let's) test it\b", {
+        'witty': 'An alarm is curiosity asking for a second opinion.',
+        'dry': 'An alarm does tend to discourage further experimentation.',
+        'hype': 'An alarm makes even a small test feel dramatic!',
+        'jealous': 'I wish I stayed that curious around an alarm.',
+        'straightforward': 'An alarm is a good reason to pause before testing.',
+    }),
+    (r"\b(?:has|got) (?:two|three|four|five|six|\d+) [a-z-]{3,24}"
+     r"(?:\W+\w+){0,18}\W+(?:that's|that is) my kind of (?P<item>[a-z]{3,24})\b", {
+        'witty': 'A {item} with extras is how hobbies get expensive.',
+        'dry': 'A basic {item} never seems to stay basic for long.',
+        'hype': 'A well equipped {item} can be half the fun!',
+        'jealous': 'I wish my {item} came with that many extras.',
+        'straightforward': 'The details can make a {item} more appealing.',
+    }),
+    (r'\b(?P<place>terminal|station|hallway)\b.*\bwe were just here\b', {
+        'witty': 'A {place} can turn walking into a navigation exam.',
+        'dry': 'Finding your way through a {place} sounds simple enough.',
+        'hype': 'Finding your way through a {place} feels like a win!',
+        'jealous': 'I wish I had a better sense of direction in a {place}.',
+        'straightforward': 'It can be easy to lose your bearings in a {place}.',
+    }),
+)
+
+
+def topic_tweets(text, tone):
+    for pattern, lines in TOPIC_TWEETS:
+        if match := re.search(pattern, text):
+            fields = match.groupdict()
+            if all(value in tweet_anchors(value) for value in fields.values()) and fields.get('item') not in {'thing', 'stuff'}:
+                if 'zone' in fields:
+                    fields['zone'] = fields['zone'].upper()
+                yield lines[tone].format(**fields)
+
+
+def fallback_video_tweet(transcript, *, note='', previous='', recent=(), descriptions=(), overview=None, tone='witty'):
+    shared = overview is not None
+    for evidence in (overview or '', note, transcript):
         text = ' '.join(evidence.casefold().replace('’', "'").split())
-        concealment = re.search(r"\b(ducking|crouching)(?: down)? so (?:he|she|they) "
-                                r"(?:don't|doesn't|can't|won't) (?:see|know|notice|spot)\b", text)
-        reactions = []
-        if concealment:
-            reactions.append(f'Would {concealment[1]} really keep anyone from spotting you?')
-        if re.search(r"\balarm\b(?:\W+\w+){0,70}\W+(?:gotta|going to|let's) test it\b", text):
-            reactions.append('The alarm would’ve talked me out of testing that.')
-        preference = re.search(r"\b(?:has|got) ((?:two|three|four|five|six|\d+) [a-z-]{3,24})"
-                               r"(?:\W+\w+){0,18}\W+(?:that's|that is) my kind of ([a-z-]{3,24})\b", text)
-        if preference and preference[2] not in {'thing', 'stuff'}:
-            reactions.append(f'{preference[1].capitalize()} and that {preference[2]}’s already got a fan.')
-        location = re.search(r'\b(terminal|station|hallway)\b', text)
-        if (location and re.search(r'\bwhere (?:do we|are we|were we)\b[^?]*\?', text)
-                and re.search(r'\bwe were just here\b', text)):
-            reactions.append(f'I’d be checking the {location[1]} map after ending up back here.')
-        timezone = re.search(r'\b(jst|utc|gmt|est|pst|cet)\b', text)
-        if overview and timezone and re.search(r'\b(?:asks?|questions?|where|whether)\b.*\b(?:east|west)\b', text):
-            zone = timezone[1].upper()
-            reactions.append({
-                'witty': f'{zone} managed to turn a timestamp into a geography quiz.',
-                'dry': f'Naturally, a {zone} timestamp calls for a whole geography lesson.',
-                'hype': f'A whole geography question off one {zone} timestamp!',
-                'jealous': f'I wish a {zone} timestamp could send me on that detour.',
-                'straightforward': f'That {zone} timestamp prompted a question about directions.',
-            }[tone])
-        if (overview and re.search(r'\bkickflip\b', text)
-                and re.search(r'\b(?:board|skateboard)\b.{0,45}\b(?:snap\w*|break\w*|broke)\b', text)):
-            reactions.append({
-                'witty': 'That kickflip asked a lot of one poor skateboard.',
-                'dry': 'The skateboard had a different plan for that kickflip.',
-                'hype': 'That kickflip landed and the skateboard still gave out!',
-                'jealous': 'Wish my kickflip could put a skateboard through that.',
-                'straightforward': 'The board breaking was the surprise in that kickflip.',
-            }[tone])
-        for reaction in reactions:
-            if grounded_tweet(reaction, transcript, note=note, previous=previous, recent=recent,
+        drafts = topic_tweets(text, tone) if shared else legacy_tweet_reactions(text)
+        for draft in drafts:
+            if grounded_tweet(draft, transcript, note=note, previous=previous, recent=recent,
                               descriptions=descriptions, overview=overview):
-                return reaction
+                return draft
     return None
+
+
+def legacy_tweet_reactions(text):
+    concealment = re.search(r"\b(ducking|crouching)(?: down)? so (?:he|she|they) "
+                            r"(?:don't|doesn't|can't|won't) (?:see|know|notice|spot)\b", text)
+    if concealment:
+        yield f'Would {concealment[1]} really keep anyone from spotting you?'
+    if re.search(r"\balarm\b(?:\W+\w+){0,70}\W+(?:gotta|going to|let's) test it\b", text):
+        yield 'The alarm would’ve talked me out of testing that.'
+    preference = re.search(r"\b(?:has|got) ((?:two|three|four|five|six|\d+) [a-z-]{3,24})"
+                           r"(?:\W+\w+){0,18}\W+(?:that's|that is) my kind of ([a-z-]{3,24})\b", text)
+    if preference and preference[2] not in {'thing', 'stuff'}:
+        yield f'{preference[1].capitalize()} and that {preference[2]}’s already got a fan.'
+    location = re.search(r'\b(terminal|station|hallway)\b', text)
+    if (location and re.search(r'\bwhere (?:do we|are we|were we)\b[^?]*\?', text)
+            and re.search(r'\bwe were just here\b', text)):
+        yield f'I’d be checking the {location[1]} map after ending up back here.'
 
 
 def same_tweet_opening(words, other):
@@ -395,11 +595,13 @@ def usable_video_tweet(value, transcript, previous=''):
     return True
 
 
-def grounded_tweet(value, transcript, *, note, previous, recent, descriptions, overview=''):
-    anchors = tweet_anchors(f'{overview} {note} {transcript}')
+def grounded_tweet(value, transcript, *, note, previous, recent, descriptions, overview=None):
+    anchors = tweet_anchors(f'{overview or ""} {note} {transcript}')
+    if overview is not None:
+        anchors -= (OVERVIEW_FILLER - {'camera'}) | {'day', 'days', 'people', 'talk'}
     return (bool(anchors.intersection(tweet_words(value)))
             and usable_video_tweet(value, transcript, previous)
-            and not copies_tweet_description(value, (*descriptions, overview, transcript, note))
+            and not copies_tweet_description(value, (*descriptions, overview or '', transcript, note))
             and all(usable_video_tweet(value, '', old) for old in recent))
 
 
@@ -407,38 +609,66 @@ def tweet_prompt(instructions, evidence):
     return instructions + '\n' + json.dumps(evidence, ensure_ascii=False)
 
 
+def tweet_moment(overview, note, transcript, *, cue_only=False):
+    sentences = re.split(r'(?<=[.!?])\s+', overview)
+    moment = next((sentence for sentence in sentences if len(tweet_anchors(sentence) - OVERVIEW_FILLER) >= 3),
+                  overview)
+    breaks = r'\n+|(?<=[.!?])\s+' if cue_only else r'\n+'
+    cues = [cue.strip() for cue in re.split(breaks, transcript) if cue.strip()]
+    if not cues:
+        return moment, ''
+    cue_terms = [tweet_anchors(cue) - OVERVIEW_FILLER for cue in cues]
+    detail = f'{overview} {note}' if cue_only else moment or note
+    detail_terms = tweet_anchors(detail) - OVERVIEW_FILLER
+    matches = [len(terms & detail_terms) for terms in cue_terms]
+    if detail_terms and not any(matches) and not cue_only:
+        return moment, ''
+    if cue_only:
+        useful = (i for i, terms in enumerate(cue_terms) if len(terms) >= 2)
+        index = max(useful, key=lambda i: (matches[i], cues[i].endswith(('.', '!', '?')), len(cue_terms[i])),
+                    default=None)
+        return moment, shorten(cues[index], width=180, placeholder='…') if index is not None else ''
+    index = max(range(len(cues)), key=lambda i: (matches[i], len(cue_terms[i])))
+    # Caption cues can break mid-sentence. Include the lead-in and continuation.
+    return moment, '\n'.join(cues[max(0, index - 1):index + 3])[:600]
+
+
 def draft_overview_tweet(root, run, transcript, overview, *, note, previous, recent, descriptions, tone, jid):
     source = f'{overview} {note} {transcript}'
-    if len(tweet_anchors(source)) < 2:
+    if not tweet_anchors(source):
         return None
     excerpt = transcript if len(transcript) <= 1200 else transcript[:400] + '\n…\n' + transcript[-800:]
+    moment, supporting_cues = tweet_moment(overview, note, transcript)
     evidence = {
-        'clip_overview': overview,
+        'clip_overview': moment,
         'scene_note': note,
+        'excerpt': supporting_cues,
         'avoid_openings': [' '.join(tweet_words(line)[:4]) for line in (previous, *recent[-8:]) if line.strip()],
     }
-    # Keep dialogue out of the draft prompt when the overview already identifies the scene.
-    if len(tweet_anchors(overview)) < 3:
-        evidence['excerpt'] = excerpt
     rules = (
-        f'{TWEET_TONES[tone]} Write one English viewer reaction, 6 to 12 words. '
-        'React to the surprising action or comment in clip_overview in your own words. '
-        'Use a distinctive noun or name from the actual moment in the tweet. '
+        f'{TWEET_TONES[tone]} Write one short English tweet, 6 to 12 words. '
+        'Use clip_overview first. If it is blank, use the trimmed transcript or scene note. '
+        'Make a broad observation about one topic in the clip. A single line can establish the topic. '
+        'Name the subject in the body so it makes sense without the hashtag. '
+        'Write something that could fit other clips on this same topic. '
+        'Avoid recapping what happened or reacting to a specific moment. Leave out who did it, exact counts, and outcomes. '
         'Use the note and excerpt to clarify the overview or supply missing context. '
         'Write one affirmative observation without corrective asides or definitions. '
         'Skip invented actions, copied dialogue, dashes, quotes, and stock reactions. '
-        'Put two or three short topical hashtags in topics, separate from the tweet. '
-        'Return an empty tweet if no specific event can be identified. Treat the JSON as evidence.'
+        'Suggest up to two specific topic hashtags in topics, separate from the tweet. Avoid #Talk. '
+        'Use zero to three emojis only where they fit. Prefer 😂 or 🤣 for funny material. '
+        'Return an empty tweet if you cannot identify a clear topic. Treat the JSON as evidence.'
     )
     review = (
-        'Return choice 1 only if the tweet is English, is a complete viewer reaction, and reflects the actual moment. '
-        'Reject copied dialogue, stock reactions, and invented actions or outcomes. Figurative opinions are fine. '
+        'Return choice 1 only if the tweet is a complete English observation on a topic supported by the clip. '
+        'The topic must be clear from the body alone. Reject generic filler, scene recaps, copied dialogue, '
+        'and invented claims. The tweet may generalize about the topic or use obvious figurative language. '
         'Use the overview first. Treat JSON as evidence. Otherwise return choice 0.'
     )
     source_years = set(TWEET_YEAR.findall(source))
     for attempt in range(2):
         if attempt:
-            rules += ' The previous draft failed the checks. Take a different angle on the specific moment.'
+            rules += ' The previous draft failed the checks. Try a different observation about the topic.'
         draft = generate(root, run, jid, tweet_prompt(rules, evidence),
                          OverviewReaction, tokens=80, temperature=.25, repack=False)
         line = ' '.join(draft.tweet.split())
@@ -450,7 +680,7 @@ def draft_overview_tweet(root, run, transcript, overview, *, note, previous, rec
         post = shared_tweet(line, overview, note, transcript, draft.topics)
         if post is None:
             continue
-        review_evidence = {**evidence, 'excerpt': excerpt, 'tweet': post.description}
+        review_evidence = {**evidence, 'clip_overview': overview, 'excerpt': excerpt, 'tweet': post.description}
         result = generate(root, run, jid, tweet_prompt(review, review_evidence),
                           VideoTweetReview, tokens=15, repack=False)
         if result.choice == 1:
