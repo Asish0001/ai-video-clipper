@@ -1,15 +1,13 @@
 import React, {useEffect, useImperativeHandle, useRef, useState} from 'react';
-import {formatPostText} from './postText.js';
 import TweetToneSelect from './TweetToneSelect.jsx';
 
 const defaults = {
   layout: 'full', facecam: null, main: null, subtitles: true,
-  subtitle_style: 'clean', note: '', hook: '', quote: '', show_quote: false, tweet_tone: 'witty',
+  subtitle_style: 'clean', hook: '', quote: '', show_quote: false, tweet_tone: 'witty',
   profile_position: {x: 72, y: 252}, hook_position: {x: 72, y: 410},
 };
 const regionNames = {facecam: 'Facecam', main: 'Main video'};
 const terminal = ['completed', 'failed', 'cancelled'];
-const emptyPost = {description: '', hashtags: ''};
 const stamp = t => {
   const tenths = Math.round(Math.max(0, t) * 10);
   return Math.floor(tenths / 600) + ':' + ((tenths % 600) / 10).toFixed(1).padStart(4, '0');
@@ -237,16 +235,9 @@ export default function ClipEditor({
     previousSavedTweet.current = savedTweet;
     setSettings(current => current.hook === prior ? {...current, hook: savedTweet} : current);
   }, [savedTweet]);
-  const [postEdits, setPostEdits] = useState();
-  const savedPost = clip.editor?.post;
-  const manualPost = postEdits === undefined ? savedPost : postEdits;
   const [tweetDraft, setTweetDraft] = useState(null);
   const [trim, setTrim] = useState(() => ({start: clip.start, end: clip.end}));
   const [captionEdits, setCaptionEdits] = useState(null);
-  const [savedNote] = useState(() => clip.editor?.note ?? '');
-  const [automaticDraft, setAutomaticDraft] = useState(null);
-  const [draftPending, setDraftPending] = useState(false);
-  const [draftError, setDraftError] = useState('');
   const [tweetPending, setTweetPending] = useState(false);
   const [tweetError, setTweetError] = useState('');
   const [activeRegion, setActiveRegion] = useState('facecam');
@@ -284,15 +275,7 @@ export default function ClipEditor({
     start: Math.max(0, Math.min(initialTrim.start - padding, trim.start)),
     end: Math.min(video.duration, Math.max(initialTrim.end + padding, trim.end)),
   };
-  const transcript = visibleCaptions.map(({caption}) => caption.text.trim()).filter(Boolean).join(' ');
   const branded = settings.layout === 'clipfrenzy';
-  const autoInput = JSON.stringify([transcript, savedNote]);
-  const savedTranscript = clip.captions.map(caption => caption.text.trim()).filter(Boolean).join(' ');
-  const savedDraft = clip.suggested_post?.kind === 'shared_tweet' ||
-    (transcript === savedTranscript && savedNote === settings.note) ? clip.suggested_post : null;
-  const currentDraft = tweetDraft ? {status: 'ready', post: tweetDraft} :
-    !branded && automaticDraft?.transcript === transcript ? automaticDraft.result : savedDraft;
-  const post = manualPost ?? currentDraft?.post ?? emptyPost;
   const splitReady = settings.layout !== 'split' || Boolean(settings.facecam && settings.main);
   const tweet = settings.hook.trim();
   const tweetQuote = settings.show_quote ? settings.quote.trim() : '';
@@ -331,63 +314,19 @@ export default function ClipEditor({
     return () => {active = false;};
   }, [base, sourceReady, video.audio]);
 
-  useEffect(() => {
-    if (branded || manualPost || savedDraft || (transcribing && !savedNote.trim())) return;
-    const [fullTranscript, note] = JSON.parse(autoInput);
-    if (!fullTranscript && !note.trim()) return;
-    let ignored = false;
-    const timer = setTimeout(() => {
-      setDraftPending(true);
-      setDraftError('');
-      api('/post-draft', {transcript: fullTranscript, note}).then(
-        result => {if (!ignored) setAutomaticDraft({transcript: fullTranscript, result});},
-        error => {if (!ignored) setDraftError(error.message);},
-      ).finally(() => {if (!ignored) setDraftPending(false);});
-    }, 700);
-    return () => {
-      ignored = true;
-      clearTimeout(timer);
-      setDraftPending(false);
-    };
-  }, [autoInput, branded, Boolean(manualPost), Boolean(savedDraft), Boolean(transcribing)]);
-
-  async function regenerateTweet(target) {
+  async function regenerateTweet() {
     const edit = payload();
-    const sharedPost = tweetDraft ?? (savedDraft?.kind === 'shared_tweet' ? savedDraft.post : null);
     setTweetPending(true);
     setTweetError('');
     setNotice('');
     try {
       const {tweet, post} = await api(base + '/video-tweet', {...edit, tone: settings.tweet_tone});
-      if (target === 'caption') setPostEdits(null);
-      if (target === 'tweet' || (!edit.editor.hook.trim() && !savedTweet.trim() && !clip.hook_edited) ||
-          (sharedPost && (tweetDraft || !clip.hook_edited) && edit.editor.hook === formatPostText(sharedPost))) {
-        setSettings(current => current.hook === edit.editor.hook ? {...current, hook: tweet} : current);
-      }
+      setSettings(current => current.hook === edit.editor.hook ? {...current, hook: tweet} : current);
       setTweetDraft(post);
     } catch (e) {
-      if (target === 'caption') setDraftError(e.message);
-      else setTweetError(e.message);
+      setTweetError(e.message);
     } finally {
       setTweetPending(false);
-    }
-  }
-
-  async function regeneratePost() {
-    setDraftError('');
-    if (branded) return regenerateTweet('caption');
-    const prior = postEdits;
-    setDraftPending(true);
-    try {
-      const result = await api('/post-draft', {transcript, note: settings.note});
-      setAutomaticDraft({transcript, result});
-      if (result.post) {
-        setPostEdits(current => current === prior ? result.post : current);
-      }
-    } catch (e) {
-      setDraftError(e.message);
-    } finally {
-      setDraftPending(false);
     }
   }
 
@@ -478,15 +417,13 @@ export default function ClipEditor({
   }
 
   function payload() {
-    const autoPost = !branded && automaticDraft?.transcript === transcript ? automaticDraft.result.post : null;
-    return {...trim, editor: {...settings, post: manualPost ?? autoPost ?? null},
+    return {...trim, editor: {...settings, note: clip.editor?.note ?? '', post: clip.editor?.post ?? null},
       source_captions: captionEdits, tweet_draft: tweetDraft};
   }
 
   function saveEdits(afterSave) {
     return run(() => api(base + '/editor', payload(), 'PUT'), () => {
       setCaptionEdits(current => current === captionEdits ? null : current);
-      setPostEdits(current => current === postEdits ? undefined : current);
       setTweetDraft(current => current === tweetDraft ? null : current);
       afterSave();
     });
@@ -495,7 +432,7 @@ export default function ClipEditor({
   function pendingEdits() {
     const settingsChanged = Object.keys(defaults).some(key =>
       JSON.stringify(settings[key]) !== JSON.stringify(clip.editor?.[key] ?? defaults[key]));
-    if (settingsChanged || captionEdits || postEdits !== undefined || tweetDraft || trim.start !== clip.start || trim.end !== clip.end) {
+    if (settingsChanged || captionEdits || tweetDraft || trim.start !== clip.start || trim.end !== clip.end) {
       return payload();
     }
     return null;
@@ -598,15 +535,16 @@ export default function ClipEditor({
             {branded && <div className="tweet-editor">
               <label>On-video tweet
                 <textarea rows={3} maxLength={140} value={settings.hook}
-                  placeholder={clip.suggested_post?.tweet_issue}
                   aria-describedby="tweet-preview-hint" onChange={event => updateSetting('hook', event.target.value)}/>
               </label>
               <p className="hint" id="tweet-preview-hint">{tweet ? 'The video preview updates as you type.' :
-                'Needs editing. Write an on-video tweet or add a What happened? note and regenerate before exporting.'}</p>
+                'Needs editing. ' + (clip.suggested_post?.tweet_issue || 'Write a tweet before exporting.')}</p>
+              {!tweet && clip.suggested_post?.tweet_cue &&
+                <p className="hint">Caption cue <q>{clip.suggested_post.tweet_cue}</q></p>}
               <TweetToneSelect value={settings.tweet_tone} onChange={tone => updateSetting('tweet_tone', tone)}/>
               <div className="editor-buttons">
                 <button aria-label="Regenerate on-video tweet" disabled={tweetPending || busy}
-                  onClick={() => regenerateTweet('tweet')}>Regenerate on-video tweet</button>
+                  onClick={regenerateTweet}>Regenerate on-video tweet</button>
                 {tweetPending && <span className="hint" role="status">Writing the tweet locally…</span>}
               </div>
               {tweetError && <p className="error-text" role="alert">{tweetError}</p>}
@@ -615,7 +553,6 @@ export default function ClipEditor({
               <button className="primary" disabled={!sourceReady || busy || !splitReady || (branded && !tweet)}
                 onClick={() => run(() => api(base + '/export', {edit: payload()}), () => {
                   setCaptionEdits(current => current === captionEdits ? null : current);
-                  setPostEdits(current => current === postEdits ? undefined : current);
                   setTweetDraft(current => current === tweetDraft ? null : current);
                   setNotice('Export queued. Download it from Export history when it finishes.');
                 })}>Export MP4</button>
@@ -716,33 +653,6 @@ export default function ClipEditor({
             {video.audio && !transcribing && !captionTrack.length && !clip.transcribed && <button disabled={!sourceReady || busy}
               onClick={() => run(() => api(base + '/transcribe'))}>Transcribe</button>}
             <a href={'/api' + base + '/subtitles'}>Download SRT</a>
-          </div>
-        </div>
-        <div className="editor-section post-fields">
-          <h3>TikTok post text</h3>
-          {draftPending && <p className="hint" role="status">Writing a draft locally…</p>}
-          {draftError && <p className="error-text" role="alert">{draftError}</p>}
-          {currentDraft?.status === 'model_missing' && <p className="hint">Set up the local drafting model in the README to generate text here.</p>}
-          {!draftPending && (currentDraft?.status === 'needs_note' ||
-            (!manualPost && !transcribing && !transcript && !settings.note.trim())) &&
-            <p className="hint">Add a short note describing what happened on screen, then regenerate.</p>}
-          <label>Description<textarea value={post.description} maxLength={2200}
-            onChange={event => setPostEdits({...post, description: event.target.value})}/></label>
-          <label>Hashtags<input value={post.hashtags} maxLength={500}
-            onChange={event => setPostEdits({...post, hashtags: event.target.value})}/></label>
-          <label>What happened? <span className="field-detail">Optional context</span>
-            <textarea value={settings.note} maxLength={500} onChange={event => updateSetting('note', event.target.value)}/>
-          </label>
-          <div className="editor-buttons">
-            <button disabled={draftPending || (!settings.note.trim() && !transcript && !(branded && clip.overview?.trim()))}
-              onClick={regeneratePost}>Regenerate caption</button>
-            <button disabled={!post.description && !post.hashtags} onClick={async () => {
-              setError('');
-              try {
-                await navigator.clipboard.writeText(formatPostText(post));
-                setNotice('Post text copied.');
-              } catch (e) {setError(e.message);}
-            }}>Copy</button>
           </div>
         </div>
       </div>

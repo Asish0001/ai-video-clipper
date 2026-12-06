@@ -1,11 +1,14 @@
 """Workspace-wide ClipFrenzy profile and the shared portrait header renderer."""
 from datetime import date, timedelta
+from functools import lru_cache
 import hashlib
 from io import BytesIO
 from pathlib import Path
+import re
 from tempfile import NamedTemporaryFile
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps
+from .context import TWEET_EMOJI
 
 WIDTH = 1080
 HEIGHT = 1920
@@ -29,7 +32,7 @@ PROFILE_FOOTER_MAX_Y = FOOTAGE_TOP - PROFILE_BOX[1] - ENGAGEMENT_SIZE[1] - 2 * T
 HOOK_FOOTER_MAX_Y = FOOTAGE_TOP - TWEET_QUOTE_TOP - TWEET_QUOTE_HEIGHT - ENGAGEMENT_SIZE[1] - 2 * TWEET_FOOTER_GAP
 TWEET_FILL = "#131212"
 TWEET_BORDER = '#414141'
-BRAND_RENDER_VERSION = 7
+BRAND_RENDER_VERSION = 8
 MAX_AVATAR_BYTES = 8 * 1024 * 1024
 
 
@@ -91,18 +94,18 @@ def font(size, bold=False):
     return ImageFont.load_default(size=size)
 
 
-def wrapped(draw, text, face, width):
+def wrapped(text, measure, width):
     lines, line = [], ''
     for word in text.split():
         candidate = f'{line} {word}' if line else word
-        if draw.textlength(candidate, font=face) <= width:
+        if measure(candidate) <= width:
             line = candidate
             continue
         if line:
             lines.append(line)
         line = ''
         for char in word:
-            if line and draw.textlength(line + char, font=face) > width:
+            if line and measure(line + char) > width:
                 lines.append(line)
                 line = ''
             line += char
@@ -116,11 +119,59 @@ def fit_text(draw, text, y, height, size, color, bold=False):
         return
     for point in range(size, 9, -2):
         face = font(point, bold)
-        lines = wrapped(draw, text, face, 878)
+        lines = wrapped(text, lambda line: draw.textlength(line, font=face), 878)
         left, top, right, bottom = draw.multiline_textbbox((0, 0), lines, font=face, spacing=8)
         if right - left <= 898 and bottom - top <= height:
             draw.multiline_text((-left, y - top), lines, fill=color, font=face, spacing=8)
             return
+
+
+EMOJI_RUNS = re.compile(f'({TWEET_EMOJI.pattern})')
+
+
+@lru_cache(maxsize=128)
+def emoji_glyph(char, size):
+    # Color emoji fonts ship fixed bitmap sizes. Render at a native size and scale the tile.
+    for path, strike in (('/System/Library/Fonts/Apple Color Emoji.ttc', 48),
+                         ('/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf', 109)):
+        try:
+            face = ImageFont.truetype(path, strike)
+            left, top, right, bottom = face.getbbox(char)
+            tile = Image.new('RGBA', (right - left, bottom - top))
+            ImageDraw.Draw(tile).text((-left, -top), char, font=face, embedded_color=True)
+            if tile.getbbox():
+                return ImageOps.contain(tile, (size, size), Image.Resampling.LANCZOS)
+        except OSError:
+            continue
+    return None
+
+
+def fit_emoji_hook(image, hook):
+    if not TWEET_EMOJI.search(hook):
+        return False
+    draw = ImageDraw.Draw(image)
+    for size in range(44, 9, -2):
+        face = font(size)
+
+        def measure(text):
+            return sum(size if TWEET_EMOJI.fullmatch(part) else draw.textlength(part, font=face)
+                       for part in EMOJI_RUNS.split(text))
+
+        lines = wrapped(hook, measure, 878).splitlines()
+        if len(lines) * (size + 8) - 8 > TWEET_BODY_HEIGHT:
+            continue
+        for index, line in enumerate(lines):
+            left, top = 0, index * (size + 8)
+            for part in EMOJI_RUNS.split(line):
+                emoji = TWEET_EMOJI.fullmatch(part)
+                tile = emoji_glyph(part, size) if emoji else None
+                if tile:
+                    image.alpha_composite(tile, (round(left), top + (size - tile.height) // 2))
+                elif part:
+                    draw.text((left, top + size // 2), part, font=face, fill='#ffffff', anchor='lm')
+                left += size if emoji else draw.textlength(part, font=face)
+        return True
+    return False
 
 
 def profile_image(root, ident):
@@ -140,7 +191,8 @@ def profile_image(root, ident):
 def hook_image(hook, quote):
     image = Image.new('RGBA', HOOK_BOX)
     draw = ImageDraw.Draw(image)
-    fit_text(draw, hook, 0, TWEET_BODY_HEIGHT, 44, '#ffffff')
+    if not fit_emoji_hook(image, hook):
+        fit_text(draw, hook, 0, TWEET_BODY_HEIGHT, 44, '#ffffff')
     if quote:
         fit_text(draw, f'“{quote}”', TWEET_QUOTE_TOP, TWEET_QUOTE_HEIGHT, 34, '#e1dce9')
     return image
