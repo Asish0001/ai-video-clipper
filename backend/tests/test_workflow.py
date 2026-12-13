@@ -483,9 +483,10 @@ def test_generation_changes_order_with_clip_type(tmp_path, monkeypatch):
     monkeypatch.setattr(main, 'describe_clip', draft)
     jobs = []
 
-    def write_tweet(ask, *, transcript, scene, note, previous, recent, game, tone):
+    def write_tweet(ask, *, transcript, scene, note, previous, recent, game, tone, descriptions):
         from app.context import SharedTweet
 
+        assert {'Sample moment', 'The clip captures a distinct event.'} <= set(descriptions)
         current = get('jobs', jobs[-1])
         assert current['state'] == 'describing and writing clip tweets'
         steps.append(current['step'])
@@ -842,6 +843,42 @@ def test_draft_tweet_retries_once_then_reports_nothing(monkeypatch):
     assert calls == [context.TweetDrafts, context.TweetPick, context.TweetDrafts]
     assert context.draft_tweet(ask, transcript='Uh. Wow. Okay.') is None
     assert len(calls) == 3
+
+
+def test_tweet_rejects_copied_title_or_overview_but_allows_shared_details(monkeypatch):
+    from app import context
+
+    title = 'Lamar Jumps the Pier to Escape the Cops'
+    overview = ('Lamar drives a sports car off the pier while police cars brake at the edge. '
+                'The car lands in the water and the wanted level drops.')
+    descriptions = (title, overview)
+    copies = [
+        'lamar jumps the pier to escape the cops',                    # the title, verbatim
+        'Lamar jumps the pier to escape cops',                        # the title, lightly edited
+        'lamar drives a sports car off the pier while police brake',  # most of an overview sentence
+        'the car lands in the water and the wanted level drops 😂',   # a whole overview sentence
+    ]
+    reuses = [
+        'lamar really said the pier is a valid getaway route 😂',     # shares a name and a detail
+        'the cops braking at the edge like they forgot cars swim',    # shares a few words
+        'wanted level gone the second that sports car hit water',     # shares specific details
+    ]
+    for line in copies:
+        assert context.copies_description(line, descriptions), line
+    for line in reuses:
+        assert not context.copies_description(line, descriptions), line
+
+    # In drafting, copies are dropped before the pick and a detail-sharing draft can win.
+    monkeypatch.setattr(context, 'random', lambda: .99)
+
+    def ask(prompt, schema, *, tokens=230, temperature=0, images=()):
+        if schema is context.TweetDrafts:
+            return schema(drafts=[*copies[1:], reuses[0]], hashtag='')
+        assert json.loads(prompt.split('\n', 1)[1])['drafts'] == {'1': reuses[0]}
+        return schema(choice=1)
+
+    post = context.draft_tweet(ask, transcript='', scene=overview, descriptions=(title,))
+    assert post.text == reuses[0] + '\n#GTA6'
 
 
 def test_tweet_hashtags_lead_with_the_game_and_fit_140_characters(monkeypatch):
@@ -1271,8 +1308,9 @@ def test_regenerate_video_tweet_uses_pending_trim_and_preserves_saved_editor(tmp
     monkeypatch.setattr(main.LLM, 'sees_images', lambda: False)
     calls = []
 
-    def write_tweet(ask, *, transcript, scene, note, previous, recent, game, tone):
+    def write_tweet(ask, *, transcript, scene, note, previous, recent, game, tone, descriptions):
         calls.append((transcript, scene, note, previous, recent))
+        assert descriptions == ('The saved clip is about an old road trip.',)
         return main.SharedTweet(description='The itinerary just became a pop quiz.', hashtags='#TripPoster')
 
     monkeypatch.setattr(main, 'draft_tweet', write_tweet)

@@ -54,7 +54,6 @@ export default function SuggestedClip({
   const [draftPending, setDraftPending] = useState(false);
   const [draftResponse, setDraftResponse] = useState(null);
   const draftRequest = useRef(null);
-  const [copyState, setCopyState] = useState('');
   const [details, setDetails] = useState(null);
   const [savingDetails, setSavingDetails] = useState(false);
   const [detailsError, setDetailsError] = useState('');
@@ -133,16 +132,6 @@ export default function SuggestedClip({
     onPrepare();
     if (needsBackfill || draftRequest.current) await requestDraft();
     setPreparingPost(true);
-  }
-
-  async function copyPost() {
-    setCopyState('');
-    try {
-      await navigator.clipboard.writeText(postText);
-      setCopyState('Copied');
-    } catch {
-      setCopyState('Could not copy post text.');
-    }
   }
 
   async function saveDetails(event) {
@@ -245,13 +234,8 @@ export default function SuggestedClip({
         </div>
         {tweetError && <p role="alert" className="error-text">{tweetError}</p>}
       </form>}
-      <div className="result-post">
-        <h4>TikTok post text</h4>
-        {postText ? <pre className="result-post-text">{postText}</pre> :
-          <p className="muted">{draftPending ? 'Writing post text…' :
-            draftStatus === 'failed' ? 'The draft could not be generated.' : 'Add context in Prepare TikTok post.'}</p>}
+      <div className="result-footer">
         <div className="result-actions">
-          <button type="button" className="result-copy" disabled={!postText} onClick={copyPost}>Copy post text</button>
           <button type="button" disabled={busy || editingTweet || draftingBeforePreview} onClick={onEdit}>Edit clip</button>
           {branded && !editingTweet && <button type="button" disabled={busy || selected} onClick={() => {
             setTweetError('');
@@ -259,7 +243,6 @@ export default function SuggestedClip({
           }}>Edit tweet</button>}
           <button type="button" className="primary" disabled={busy || editingTweet} onClick={openPost}
             aria-busy={draftPending}>Prepare TikTok post</button>
-          {copyState && <span role="status" className="result-copy-status">{copyState}</span>}
         </div>
       </div>
     </div>

@@ -303,6 +303,26 @@ def usable_tweet(line, transcript, avoid=()):
     return True
 
 
+def copies_description(line, descriptions):
+    """True if a tweet restates a clip title or overview verbatim or nearly verbatim.
+
+    Sharing names and individual details is fine; lifting a long run of words or
+    a lightly edited copy of a whole title or sentence is not.
+    """
+    words = tweet_words(line)
+    if len(words) < 3:
+        return False
+    for text in descriptions:
+        for part in dict.fromkeys((text, *re.split(r'(?<=[.!?;])\s+', text or ''))):
+            other = tweet_words(part or '')
+            if len(other) < 3:
+                continue
+            match = SequenceMatcher(None, words, other, autojunk=False)
+            if match.find_longest_match().size >= max(5, round(.6 * len(words))) or match.ratio() >= .8:
+                return True
+    return False
+
+
 def build_tweet(line, game=DEFAULT_GAME, suggested=''):
     tags = [tag for tag in (game_hashtag(game),) if tag]
     extra = '#' + re.sub(r'[^A-Za-z0-9]', '', suggested)
@@ -316,7 +336,8 @@ def build_tweet(line, game=DEFAULT_GAME, suggested=''):
     return SharedTweet(description=line, hashtags=' '.join(tags))
 
 
-def draft_tweet(ask, *, transcript, scene='', note='', previous='', recent=(), game=DEFAULT_GAME, tone='witty'):
+def draft_tweet(ask, *, transcript, scene='', note='', previous='', recent=(), game=DEFAULT_GAME, tone='witty',
+                descriptions=()):
     """Draft several tweets, drop unusable ones, and let the model pick the best. None if nothing passes."""
     if not (scene.strip() or note.strip() or tweet_anchors(transcript)):
         return None
@@ -333,7 +354,8 @@ def draft_tweet(ask, *, transcript, scene='', note='', previous='', recent=(), g
     for temperature in (.8, 1.0):
         drafts = ask(prompt, TweetDrafts, tokens=240, temperature=temperature)
         lines = [line for line in dict.fromkeys(clean_tweet(text) for text in drafts.drafts)
-                 if usable_tweet(line, transcript, avoid)]
+                 if usable_tweet(line, transcript, avoid)
+                 and not copies_description(line, (scene, *descriptions))]
         if not lines:
             continue
         review = {**evidence, 'drafts': {number: line for number, line in enumerate(lines, 1)}}

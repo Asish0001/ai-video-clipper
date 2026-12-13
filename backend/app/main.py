@@ -647,6 +647,14 @@ def tweet_transcript(captions):
     return '\n'.join(cue['text'].strip() for cue in captions if cue['text'].strip())
 
 
+def tweet_descriptions(clip):
+    # Titles and overviews a generated tweet must not restate.
+    draft = clip.get('suggested_post') or {}
+    return tuple(dict.fromkeys(text for text in (
+        clip.get('gallery_title'), clip.get('title'), clip.get('overview'), draft.get('title'), draft.get('overview'),
+    ) if text))
+
+
 def saved_overview(clip):
     cached = clip.get('suggested_post') or {}
     return clip.get('overview', cached.get('overview')) or ''
@@ -731,18 +739,21 @@ def draft_clip_tweet(clip, transcript, visual=None, *, note=None, previous='', r
             ask.check()
             # A saved overview describes the saved selection only.
             scene = tweet_overview(saved_overview(clip)) if bounds is None else ''
+            descriptions = tweet_descriptions(clip)
             if not scene and LLM.sees_images():
                 start, end = bounds or (clip['start'], clip['end'])
                 try:
-                    scene = describe_selection(source_video(clip['video_id']), start, end, transcript,
-                                               visual or {}, clip_game(clip), ask, jid)['overview']
+                    details = describe_selection(source_video(clip['video_id']), start, end, transcript,
+                                                 visual or {}, clip_game(clip), ask, jid)
+                    scene = details['overview']
+                    descriptions = (*descriptions, details['title'])
                 except HTTPException:
                     scene = ''
             if not (scene or note.strip() or tweet_anchors(transcript)):
                 return ClipTweetDraft(issue=TWEET_NEEDS_CONTEXT)
             post = draft_tweet(ask, transcript=transcript, scene=scene, note=note, previous=tweet_body(previous),
                                recent=[tweet_body(line) for line in recent], game=clip_game(clip),
-                               tone=tone or 'witty')
+                               tone=tone or 'witty', descriptions=descriptions)
         finally:
             POST_DRAFT_LOCK.release()
         if post:
