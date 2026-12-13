@@ -105,16 +105,27 @@ function generationStep(job) {
     ? {current, total} : null;
 }
 
+// A Twitch import queues each clip as soon as it is ready.
+const clipsReady = (job, step) => job?.kind === 'twitch' && typeof job.ready === 'number' && step ? job.ready : null;
+
 function progressFraction(job, step) {
+  const ready = clipsReady(job, step);
+  if (ready !== null) return ready / step.total;
   if (step) return (step.current - 1) / step.total;
   return job?.state === 'scanning VOD audio' && typeof job.progress === 'number' ? job.progress : null;
 }
 
 function generationMessage(job, readyCount, step) {
   if (job.cancel_requested && !terminal.includes(job.state)) return 'Cancelling…';
+  const kept = job.kind === 'twitch' && readyCount ? ` ${readyCount} ready ${readyCount === 1 ? 'clip' : 'clips'} kept.` : '';
   if (job.state === 'completed') return readyCount + (readyCount === 1 ? ' clip ready' : ' clips ready');
-  if (job.state === 'failed') return 'Couldn’t generate clips.';
-  if (job.state === 'cancelled') return 'Generation cancelled.';
+  if (job.state === 'failed') return (job.kind === 'twitch' ? 'Couldn’t finish the import.' : 'Couldn’t generate clips.') + kept;
+  if (job.state === 'cancelled') return (job.kind === 'twitch' ? 'Import cancelled.' : 'Generation cancelled.') + kept;
+  const ready = clipsReady(job, step);
+  if (ready !== null) {
+    const phase = job.state.startsWith('fetching ') ? 'downloading clip ' : 'writing the tweet for clip ';
+    return `${ready} of ${step.total} clips ready · ${phase}${step.current}`;
+  }
   if (job.state === 'queued') return 'Waiting to start…';
   const phases = {
     'describing and writing clip tweets': 'Writing clip tweets',
@@ -595,7 +606,8 @@ function App() {
         }}
         onReview={clipView === 'queue' ? reviewClip : undefined}
         onDelete={() => reviewClip('trash')}/> :
-        <p className="muted">{clipView === 'saved' ? 'Kept clips appear here.' : 'Review queue is empty.'}</p>}
+        <p className="muted">{clipView === 'saved' ? 'Kept clips appear here.' : remote && generating ?
+          'Clips appear here as each one is ready.' : 'Review queue is empty.'}</p>}
     </section>}
     {clip && <ClipEditor key={clip.id} clip={clip} avatarId={data.avatar_id} video={mediaVideo} jobs={mediaJobs}
       sourceReady={mediaReady} sourceOffset={offsetOf(clip.video_id)}

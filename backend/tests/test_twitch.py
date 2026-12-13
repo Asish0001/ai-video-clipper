@@ -169,35 +169,88 @@ def test_rescan_reuses_cached_audio_and_appends_to_the_same_queue(tmp_path, monk
         assert get('clips', clips[0]['id'])['review_position'] == 4
 
 
-def test_cancel_during_fetch_removes_downloaded_windows(tmp_path, monkeypatch):
-    fetched = []
-    mock_import(monkeypatch, tmp_path, fetched=fetched)
+def pause_on_fetch(monkeypatch, fetched, number):
+    """Hold the import inside its download of window `number` until released; check() then runs."""
     entered, release = threading.Event(), threading.Event()
     fetch = main.twitch.fetch_window
 
     def slow_fetch(*args, check, **kwargs):
         offset = fetch(*args, check=lambda: None, **kwargs)
-        if len(fetched) == 2:
+        if len(fetched) == number:
             entered.set()
-            release.wait(5)
+            assert release.wait(10)
             check()
         return offset
 
     monkeypatch.setattr(main.twitch, 'fetch_window', slow_fetch)
+    return entered, release
+
+
+def four_peaks(start, length):
+    return loud_at(230, 290, 350, 410)[int(start):int(start + length)]
+
+
+def import_clips(video_id):
+    windows = {v['id'] for v in all_rows('videos') if v.get('parent') == video_id}
+    return sorted((c for c in all_rows('clips') if c['video_id'] in windows), key=lambda c: c['review_position'])
+
+
+def test_clips_join_the_queue_as_each_finishes_and_keep_review_decisions(tmp_path, monkeypatch):
+    fetched = []
+    mock_import(monkeypatch, tmp_path, fetched=fetched, scan=four_peaks)
+    entered, release = pause_on_fetch(monkeypatch, fetched, 4)
     with TestClient(app) as client:
         job = client.post('/api/twitch', json={'url': 'https://www.twitch.tv/videos/42', 'range_start': 200,
-                                               'range_end': 400, 'count': 2}).json()
-        assert entered.wait(10)
+                                               'range_end': 440, 'count': 4}).json()
+        assert entered.wait(20)
+        # Three clips are queued while the fourth downloads, each playable and editable.
+        running = next(j for j in client.get('/api/workspace').json()['jobs'] if j['id'] == job['id'])
+        assert running['state'] == 'fetching 1080p60 video' and running['step'] == {'current': 4, 'total': 4}
+        assert running['ready'] == running['result_count'] == 3
+        first, second, third = import_clips(job['video_id'])
+        assert [c['review_position'] for c in (first, second, third)] == [1, 2, 3]
+        media = client.get(f'/api/videos/{first["video_id"]}/media', headers={'Range': 'bytes=0-1023'})
+        assert media.status_code == 206 and len(media.content) == 1024
+        captions = [{'start': 0, 'end': 2, 'text': 'Edited while importing'}]
+        client.put(f'/api/clips/{first["id"]}/captions', json={'captions': captions}).raise_for_status()
+        client.put(f'/api/clips/{first["id"]}/review', json={'decision': 'kept'}).raise_for_status()
+        client.put(f'/api/clips/{second["id"]}/review', json={'decision': 'skipped'}).raise_for_status()
+        client.delete(f'/api/clips/{third["id"]}').raise_for_status()
+        release.set()
+        done = wait(client, job['id'])
+        assert done['state'] == 'completed' and done['ready'] == done['result_count'] == 4
+
+        clips = {c['id']: c for c in all_rows('clips')}
+        assert clips[first['id']]['review_status'] == 'kept'
+        assert clips[first['id']]['captions'][0]['text'] == 'Edited while importing'
+        assert third['id'] not in clips
+        # The skipped clip stays where Skip put it; the new clip joins behind it.
+        fourth, = [c for c in import_clips(job['video_id']) if c['id'] not in (first['id'], second['id'])]
+        assert clips[second['id']]['review_status'] == 'skipped'
+        assert (clips[second['id']]['review_position'], fourth['review_position']) == (4, 5)
+
+
+def test_cancel_keeps_ready_clips_and_removes_the_unfinished_download(tmp_path, monkeypatch):
+    fetched = []
+    mock_import(monkeypatch, tmp_path, fetched=fetched, scan=four_peaks)
+    entered, release = pause_on_fetch(monkeypatch, fetched, 3)
+    with TestClient(app) as client:
+        job = client.post('/api/twitch', json={'url': 'https://www.twitch.tv/videos/42', 'range_start': 200,
+                                               'range_end': 440, 'count': 4}).json()
+        assert entered.wait(20)
         client.post(f'/api/jobs/{job["id"]}/cancel')
         release.set()
-        assert wait(client, job['id'])['state'] == 'cancelled'
-        assert not [v for v in all_rows('videos') if v.get('parent') == job['video_id']]
-        videos = {v['id'] for v in all_rows('videos')}
-        assert all(c['video_id'] in videos for c in all_rows('clips'))
-        assert len(fetched) == 2 and not any(f['target'].exists() for f in fetched)
+        done = wait(client, job['id'])
+        assert done['state'] == 'cancelled' and done['result_count'] == done['ready'] == 2
+        assert len(fetched) == 3
+        kept = import_clips(job['video_id'])
+        assert len(kept) == 2 and all(fetched[i]['target'].is_file() for i in (0, 1))
+        assert {c['video_id'] for c in kept} == {v['id'] for v in all_rows('videos')
+                                                 if v.get('parent') == job['video_id']}
+        # The window that was downloading when Cancel arrived is gone, with its temporary files.
+        assert not fetched[2]['target'].exists()
         assert not any(main.ROOT.joinpath('temp').iterdir())
         assert all(not f['folder'].exists() for f in fetched)
-        assert get('videos', job['video_id'])['kind'] == 'twitch'
 
 
 def test_scan_audio_measures_per_second_loudness(tmp_path):

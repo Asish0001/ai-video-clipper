@@ -1027,14 +1027,25 @@ def import_twitch_vod(j):
         warning = warning or judge_warning
     ranked = rank_by_type(candidates, s['clip_type'], scores)[:count] if candidates else []
 
-    created = []
-    try:
-        windows = []
-        for index, candidate in enumerate(ranked, 1):
-            stage(jid, f'fetching {streams.video_label} video', step={'current': index, 'total': len(ranked)})
-            ident = uuid.uuid4().hex
-            target = ROOT / 'sources' / ident
-            created.append(ident)
+    import cv2
+    detector = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
+    read_text = shutil.which('tesseract') is not None
+    can_draft = model_ready(ROOT)
+    total = len(ranked)
+    with JOB_LOCK:
+        current = get('jobs', jid)
+        current.update(ready=0, result_count=0, warning=warning,
+                       vod={'title': streams.title, 'quality': streams.video_label, 'scan_start': start, 'scan_end': end})
+        put('jobs', current)
+    # Each clip is downloaded, described, and queued before the next starts, so review can begin at once.
+    records = []
+    for index, candidate in enumerate(ranked, 1):
+        step = {'current': index, 'total': total}
+        ident = uuid.uuid4().hex
+        target = ROOT / 'sources' / ident
+        try:
+            check(jid)
+            stage(jid, f'fetching {streams.video_label} video', step=step)
             with TemporaryDirectory(dir=ROOT / 'temp') as folder:
                 offset = twitch.fetch_window(
                     streams.video_url, max(0, candidate['start'] - TWITCH_PAD),
@@ -1042,11 +1053,6 @@ def import_twitch_vod(j):
                     run=lambda args: run(args, jid), check=lambda: check(jid), progress=lambda fraction: None,
                     headers=streams.headers)
             metadata = probe(target, jid)
-            window = dict(id=ident, name=f'{streams.title} {clock(candidate["start"])}.mp4', parent=parent['id'],
-                          kind='twitch-window', vod_id=streams.vod_id, vod_offset=offset,
-                          quality=streams.video_label, path=f'sources/{ident}', ready=True,
-                          created=time.time(), **metadata)
-            put('videos', window)
             # Clip times become relative to the downloaded window.
             local = dict(candidate)
             local['start'] = max(0.0, candidate['start'] - offset)
@@ -1055,32 +1061,37 @@ def import_twitch_vod(j):
                 raise RuntimeError(f'Twitch returned video that doesn’t cover {clock(candidate["start"])}.')
             local['event'] = min(local['end'], max(local['start'], candidate['event'] - offset))
             local['source_offset'] = offset
+            put('videos', dict(id=ident, name=f'{streams.title} {clock(candidate["start"])}.mp4', parent=parent['id'],
+                               kind='twitch-window', vod_id=streams.vod_id, vod_offset=offset,
+                               quality=streams.video_label, path=f'sources/{ident}', ready=True,
+                               created=time.time(), **metadata))
             # Media steps need the resolved file path, as for any other source.
-            windows.append((source_video(ident), local))
-
-        import cv2
-        detector = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
-        read_text = shutil.which('tesseract') is not None
-        can_draft = model_ready(ROOT)
-        records = []
-        for index, (window, local) in enumerate(windows, 1):
-            check(jid)
+            window = source_video(ident)
             try:
                 local['visual'] = read_visual_context(window, local, None, detector, read_text, jid)
             except (RuntimeError, cv2.error, ValueError):
                 local['visual'] = {}
-            records.append(build_clip_record(j, window, s, local, records, can_draft,
-                                             step={'current': index, 'total': len(windows)}))
-        save_generated_clips(jid, records, warning, parent['id'],
-                             vod={'title': streams.title, 'quality': streams.video_label,
-                                  'scan_start': start, 'scan_end': end})
-    except BaseException:
-        # Leave nothing behind from a cancelled or failed import.
-        with connect() as db:
-            for ident in created:
-                (ROOT / 'sources' / ident).unlink(missing_ok=True)
+            record = build_clip_record(j, window, s, local, records, can_draft, step)
+        except BaseException:
+            # Keep clips that are already queued. Remove only this unfinished window.
+            target.unlink(missing_ok=True)
+            with connect() as db:
                 db.execute('DELETE FROM videos WHERE id=?', (ident,))
-        raise
+            raise
+        with JOB_LOCK:
+            # Join the end of the queue as it stands now, behind any clip skipped meanwhile.
+            record['review_position'] = next_review_position(parent['id'])
+            records.append(record)
+            current = get('jobs', jid)
+            current.update(ready=len(records), result_count=len(records), updated=time.time())
+            with connect() as db:
+                db.execute('INSERT INTO clips VALUES (?,?)', (record['id'], json.dumps(record)))
+                db.execute('UPDATE jobs SET data=? WHERE id=?', (json.dumps(current), jid))
+    with JOB_LOCK:
+        check(jid)
+        current = get('jobs', jid)
+        current.update(state='completed', progress=1, step=None, updated=time.time())
+        put('jobs', current)
 
 
 def process(j):
