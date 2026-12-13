@@ -9,6 +9,7 @@
 .local-open{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:end;gap:8px 12px;max-width:720px;margin-top:14px}
 .local-open-actions{display:flex;gap:8px;flex-wrap:wrap}
 .local-open small{grid-column:1/-1;color:#9397a7}
+.twitch-import{grid-template-columns:minmax(0,1fr)}.twitch-import .settings{grid-template-columns:repeat(3,minmax(0,1fr));margin:0}
 .projectbar{grid-area:source;display:flex;align-items:center;flex-wrap:wrap;gap:8px 14px;min-width:0}
 .source-picker{flex-direction:row;align-items:center;max-width:100%;font-weight:600}
 .source-picker select{width:clamp(130px,20vw,280px);font-weight:400}

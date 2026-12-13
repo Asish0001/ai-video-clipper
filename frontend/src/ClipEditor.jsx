@@ -10,7 +10,9 @@ const regionNames = {facecam: 'Facecam', main: 'Main video'};
 const terminal = ['completed', 'failed', 'cancelled'];
 const stamp = t => {
   const tenths = Math.round(Math.max(0, t) * 10);
-  return Math.floor(tenths / 600) + ':' + ((tenths % 600) / 10).toFixed(1).padStart(4, '0');
+  const seconds = ((tenths % 600) / 10).toFixed(1).padStart(4, '0');
+  return tenths >= 36000 ? Math.floor(tenths / 36000) + ':' + String(Math.floor(tenths / 600) % 60).padStart(2, '0') +
+    ':' + seconds : Math.floor(tenths / 600) + ':' + seconds;
 };
 
 // Artwork and drag bounds use the same reference pixels as the MP4 renderer.
@@ -181,7 +183,7 @@ function FramingPicker({videoRef, playing, regions, active, setActive, chooseReg
   </div>;
 }
 
-function Timeline({start, end, position, range, updateTrim, seek}) {
+function Timeline({start, end, position, range, offset = 0, updateTrim, seek}) {
   const track = useRef(null);
   const drag = useRef(null);
   const percent = t => (t - range.start) / (range.end - range.start) * 100 + '%';
@@ -208,7 +210,7 @@ function Timeline({start, end, position, range, updateTrim, seek}) {
       {['start', 'end'].map(key => <button key={key} className={'trim-handle trim-' + key}
         type="button" data-handle={key} role="slider" aria-label={'Trim ' + key + ' handle'}
         aria-valuemin={range.start} aria-valuemax={range.end} aria-valuenow={key === 'start' ? start : end}
-        aria-valuetext={stamp(key === 'start' ? start : end)} style={{left: percent(key === 'start' ? start : end)}}
+        aria-valuetext={stamp((key === 'start' ? start : end) + offset)} style={{left: percent(key === 'start' ? start : end)}}
         onKeyDown={event => {
           const step = {ArrowLeft: -.1, ArrowDown: -.1, ArrowRight: .1, ArrowUp: .1}[event.key];
           if (!step) return;
@@ -217,13 +219,13 @@ function Timeline({start, end, position, range, updateTrim, seek}) {
         }}/>)}
     </div>
     <div className="timeline-labels">
-      <span>{stamp(range.start)}</span><span>{(end - start).toFixed(2)}s selected</span><span>{stamp(range.end)}</span>
+      <span>{stamp(range.start + offset)}</span><span>{(end - start).toFixed(2)}s selected</span><span>{stamp(range.end + offset)}</span>
     </div>
   </div>;
 }
 
 export default function ClipEditor({
-  clip, avatarId, video, jobs, sourceReady, mediaUrl, mediaSegment, needsPreview, previewJob, failedPreview,
+  clip, avatarId, video, jobs, sourceReady, sourceOffset = 0, mediaUrl, mediaSegment, needsPreview, previewJob, failedPreview,
   ref, reviewBusy, onClose, onMediaError, checkVideoTrack, api, refresh,
 }) {
   const [settings, setSettings] = useState(() => ({...defaults, ...clip.editor}));
@@ -484,7 +486,7 @@ export default function ClipEditor({
 
   return <section id="clip-editor" className="panel portrait-editor" aria-label="Clip editor" ref={editor}>
     <div className="panelhead editor-heading">
-      <div><h2 ref={editorHeading} tabIndex={-1}>Clip editor</h2><p>{stamp(trim.start)} – {stamp(trim.end)}</p></div>
+      <div><h2 ref={editorHeading} tabIndex={-1}>Clip editor</h2><p>{stamp(trim.start + sourceOffset)} – {stamp(trim.end + sourceOffset)}</p></div>
       <div className="editor-buttons">
         <button disabled={busy || reviewBusy || tweetPending} onClick={() => saveEdits(() => setNotice('Edits saved.'))}>Save edits</button>
         <button disabled={busy || reviewBusy || tweetPending}
@@ -566,7 +568,7 @@ export default function ClipEditor({
             </div>
           </div>
         </div>
-        <Timeline {...trim} position={Math.max(range.start, Math.min(range.end, position))} range={range}
+        <Timeline {...trim} position={Math.max(range.start, Math.min(range.end, position))} range={range} offset={sourceOffset}
           updateTrim={updateTrim} seek={at => {videoRef.current?.pause(); seek(at);}}/>
         <div className="settings bounds">
           {['start', 'end'].map(key => <label key={key}>{key} (seconds)

@@ -47,7 +47,7 @@ function ClipPlayer({path, ready, onPlay, tweetPreview}) {
 }
 
 export default function SuggestedClip({
-  clip, sourceRevision, avatarId, label, index, formatTime, selected, sourceReady, busy, api, refresh, onEdit, onReview, onDelete, onPlay, onPrepare,
+  clip, sourceRevision, avatarId, label, index, formatTime, selected, sourceReady, sourceOffset = 0, busy, api, refresh, onEdit, onReview, onDelete, onPlay, onPrepare,
 }) {
   const card = useRef(null);
   const [nearby, setNearby] = useState(false);
@@ -200,7 +200,7 @@ export default function SuggestedClip({
         }}>Edit details</button>}
       </div>
       <dl className="result-meta">
-        <div><dt>Source</dt><dd>{formatTime(clip.start)} – {formatTime(clip.end)}</dd></div>
+        <div><dt>Source</dt><dd>{formatTime(clip.start + sourceOffset)} – {formatTime(clip.end + sourceOffset)}</dd></div>
         <div><dt>Duration</dt><dd>{durationLabel}</dd></div>
         <div><dt>Review</dt><dd>{reviewLabels[clip.review_status]}</dd></div>
         {needsHook && <div><dt>On-video tweet</dt><dd>Needs editing</dd></div>}

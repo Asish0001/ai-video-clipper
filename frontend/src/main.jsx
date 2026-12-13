@@ -18,7 +18,10 @@ const terminal = ['completed', 'failed', 'cancelled'];
 const reviewPosition = clip => clip.review_position ?? (clip.review_status === 'skipped' ? 0 : -1);
 const time = s => {
   const tenths = Math.round(s * 10);
-  return Math.floor(tenths / 600) + ':' + ((tenths % 600) / 10).toFixed(1).padStart(4, '0');
+  const seconds = ((tenths % 600) / 10).toFixed(1).padStart(4, '0');
+  // Twitch VOD times pass an hour; show them as h:mm:ss like Twitch does.
+  return tenths >= 36000 ? Math.floor(tenths / 36000) + ':' + String(Math.floor(tenths / 600) % 60).padStart(2, '0') +
+    ':' + seconds : Math.floor(tenths / 600) + ':' + seconds;
 };
 
 async function api(path, body, method = 'POST') {
@@ -102,15 +105,32 @@ function generationStep(job) {
     ? {current, total} : null;
 }
 
+function progressFraction(job, step) {
+  if (step) return (step.current - 1) / step.total;
+  return job?.state === 'scanning VOD audio' && typeof job.progress === 'number' ? job.progress : null;
+}
+
 function generationMessage(job, readyCount, step) {
   if (job.cancel_requested && !terminal.includes(job.state)) return 'Cancelling…';
   if (job.state === 'completed') return readyCount + (readyCount === 1 ? ' clip ready' : ' clips ready');
   if (job.state === 'failed') return 'Couldn’t generate clips.';
   if (job.state === 'cancelled') return 'Generation cancelled.';
   if (job.state === 'queued') return 'Waiting to start…';
-  if (job.state === 'writing clip tweets' || job.state === 'describing and writing clip tweets') {
-    const phase = 'Writing clip tweets';
+  const phases = {
+    'describing and writing clip tweets': 'Writing clip tweets',
+    'writing clip tweets': 'Writing clip tweets',
+    'resolving VOD': 'Looking up the Twitch VOD',
+    'reading candidate transcripts': 'Transcribing candidate moments',
+  };
+  if (job.state === 'scanning VOD audio') {
+    return 'Scanning VOD audio' + (typeof job.progress === 'number' ? ` · ${Math.round(job.progress * 100)}%` : '…');
+  }
+  if (job.state?.startsWith('fetching ')) {
+    const phase = 'Downloading ' + job.state.slice(9) + ' for selected clips';
     return step ? `${phase} · ${step.current} of ${step.total}` : phase + '…';
+  }
+  if (phases[job.state]) {
+    return step ? `${phases[job.state]} · ${step.current} of ${step.total}` : phases[job.state] + '…';
   }
   return 'Finding highlights…';
 }
@@ -136,6 +156,8 @@ function App() {
   const [generationError, setGenerationError] = useState(null);
   const [unsupported, setUnsupported] = useState('');
   const [failedPreview, setFailedPreview] = useState('');
+  const [twitchForm, setTwitchForm] = useState(false);
+  const [twitch, setTwitch] = useState({url: '', range_start: '', range_end: '', count: 5});
   const upload = useRef(null);
   const localPath = useRef(null);
   const profileUpload = useRef(null);
@@ -145,33 +167,47 @@ function App() {
   const restoreSource = useRef(new URLSearchParams(window.location.search).get('video'));
   const workspaceRequests = useRef({started: 0, applied: 0});
   const video = data.videos.find(v => v.id === vid);
-  const clips = data.clips.filter(c => c.video_id === vid);
+  const videoById = Object.fromEntries(data.videos.map(item => [item.id, item]));
+  // A Twitch import and its downloaded clip windows share one review queue.
+  const members = new Set([vid, ...data.videos.filter(item => item.parent && item.parent === vid).map(item => item.id)]);
+  const remote = video?.kind === 'twitch';
+  const offsetOf = videoId => videoById[videoId]?.vod_offset ?? 0;
+  const clips = data.clips.filter(c => members.has(c.video_id));
   const hasMissingTweets = clips.some(c =>
     c.editor?.layout === 'clipfrenzy' && !c.editor.hook?.trim() && !c.hook_edited);
   const queue = clips.filter(c => c.review_status !== 'kept').sort((a, b) => reviewPosition(a) - reviewPosition(b));
   const savedClips = clips.filter(c => c.review_status === 'kept');
   const current = clipView === 'queue' ? queue[0] : savedClips.find(c => c.id === savedId) ?? savedClips[0];
   const clip = current?.id === cid ? current : undefined;
-  const jobs = data.jobs.filter(j => j.video_id === vid || j.clip?.video_id === vid);
-  const exports = data.exports.filter(e => e.video_id === vid);
+  const jobs = data.jobs.filter(j => members.has(j.video_id) || members.has(j.clip?.video_id));
+  const exports = data.exports.filter(e => members.has(e.video_id));
   const sourceReady = Boolean(video?.ready && !video.source_error);
-  const needsPreview = unsupported === vid || Boolean(video && !video.local && video.full_preview === false);
-  const previewJob = jobs.find(job => job.kind === 'preview' && !terminal.includes(job.state));
-  const lastAnalysis = jobs.find(job => job.kind === 'analyze');
+  // The editor plays the clip's own source: for an imported clip, its downloaded window.
+  const mediaVideo = (clip && videoById[clip.video_id]) || video;
+  const mediaVid = mediaVideo?.id ?? '';
+  const mediaReady = Boolean(mediaVideo?.ready && !mediaVideo.source_error && mediaVideo.kind !== 'twitch');
+  const needsPreview = unsupported === mediaVid ||
+    Boolean(mediaVideo && !mediaVideo.local && mediaVideo.full_preview === false);
+  const mediaJobs = jobs.filter(job => job.video_id === mediaVid);
+  const previewJob = mediaJobs.find(job => job.kind === 'preview' && !terminal.includes(job.state));
+  const lastAnalysis = jobs.find(job => job.kind === 'analyze' || job.kind === 'twitch');
   const awaitingSnapshot = submittedJob?.video_id === vid && submittedJob.created > (lastAnalysis?.created ?? 0);
   const analysis = awaitingSnapshot ? submittedJob : lastAnalysis;
   const generating = Boolean(analysis && !terminal.includes(analysis.state));
   const starting = submitting === vid && Boolean(vid);
   const showProgress = starting || generating;
   const step = showProgress && !starting && !analysis?.cancel_requested ? generationStep(analysis) : null;
+  const fraction = showProgress && !starting && !analysis?.cancel_requested ? progressFraction(analysis, step) : null;
   const requestFailed = generationError?.videoId === vid;
   const readyCount = analysis?.result_count ?? clips.filter(item => item.job_id === analysis?.id).length;
   const inspect = jobs.find(job => job.kind === 'inspect');
-  const cached = video?.clip_preview;
+  const cached = mediaVideo?.clip_preview;
   const clipPreview = needsPreview && cached && cached.id !== failedPreview ? cached : null;
   const videoPath = '/videos/' + vid;
-  const playbackUrl = clipPreview ? videoPath + '/clip-preview/' + clipPreview.id : videoPath + '/media?v=' + (video?.media_revision || '');
-  const mediaUrl = sourceReady && (!needsPreview || clipPreview) ? '/api' + playbackUrl : '';
+  const mediaPath = '/videos/' + mediaVid;
+  const playbackUrl = clipPreview ? mediaPath + '/clip-preview/' + clipPreview.id :
+    mediaPath + '/media?v=' + (mediaVideo?.media_revision || '');
+  const mediaUrl = mediaReady && (!needsPreview || clipPreview) ? '/api' + playbackUrl : '';
 
   async function refresh() {
     const requests = workspaceRequests.current;
@@ -290,11 +326,22 @@ function App() {
     }
   }
 
+  function importTwitch(event) {
+    event.preventDefault();
+    action(async () => {
+      const job = await api('/twitch', {...settings, ...twitch, audio_weight: 1, chat_weight: 0, region: null,
+        count: +twitch.count});
+      selectSource(job.video_id);
+      setSubmittedJob(job);
+      setTwitchForm(false);
+    });
+  }
+
   function mediaError() {
     if (clipPreview) {
       setFailedPreview(clipPreview.id);
     } else {
-      setUnsupported(vid);
+      setUnsupported(mediaVid);
       refresh();
     }
   }
@@ -332,6 +379,8 @@ function App() {
           <button onClick={() => upload.current.click()} disabled={busy}>Upload video</button>
           <button aria-expanded={sourceForm} aria-controls="open-local-form" disabled={busy}
             onClick={() => setSourceForm(open => !open)}>Open local video</button>
+          <button aria-expanded={twitchForm} aria-controls="twitch-import-form" disabled={busy}
+            onClick={() => setTwitchForm(open => !open)}>Import Twitch VOD</button>
           <input ref={upload} type="file" accept="video/*,.mkv,.mov" hidden onChange={event => {
             const file = event.target.files[0];
             event.target.value = '';
@@ -345,7 +394,8 @@ function App() {
           {data.videos.length > 0 && <select aria-label="Source video" value={vid}
             onChange={event => selectSource(event.target.value)} disabled={busy || reviewing}>
             <option value="">Choose an existing video</option>
-            {data.videos.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+            {data.videos.filter(item => !item.parent).map(item =>
+              <option key={item.id} value={item.id}>{item.name}</option>)}
           </select>}
         </div>
         {sourceForm && <form id="open-local-form" className="local-open" onSubmit={event => {
@@ -374,6 +424,31 @@ function App() {
           </div>
           <small id="local-path-help">Select the video in Finder, press Option–Command–C, then paste the path here.</small>
         </form>}
+        {twitchForm && <form id="twitch-import-form" className="local-open twitch-import" onSubmit={importTwitch}>
+          <label>Twitch VOD URL
+            <input autoFocus required type="url" value={twitch.url} placeholder="https://www.twitch.tv/videos/123456789"
+              onChange={event => setTwitch(current => ({...current, url: event.target.value}))}/>
+          </label>
+          <div className="settings">
+            <label>Start (optional)
+              <input value={twitch.range_start} placeholder="1:00:00"
+                onChange={event => setTwitch(current => ({...current, range_start: event.target.value}))}/>
+            </label>
+            <label>End (optional)
+              <input value={twitch.range_end} placeholder="1:15:00"
+                onChange={event => setTwitch(current => ({...current, range_end: event.target.value}))}/>
+            </label>
+            <label>Clips
+              <input type="number" min="1" max="30" required value={twitch.count}
+                onChange={event => setTwitch(current => ({...current, count: event.target.value}))}/>
+            </label>
+          </div>
+          <div className="local-open-actions">
+            <button className="primary" disabled={busy || !twitch.url.trim()}>Scan VOD</button>
+          </div>
+          <small>For public VODs you have permission to process. Clipper scans the audio for the range, then
+            downloads video only for the clips it selects. Clip type, game, and tweet tone come from the settings below.</small>
+        </form>}
         {video?.source_error && <div className="source-recovery">
           <p className="error-text" role="alert">{video.source_error}</p>
           <button type="button" aria-expanded={relinking} aria-controls="relink-source-form"
@@ -396,7 +471,9 @@ function App() {
             <small>This replaces the source for all saved clips from this video.</small>
           </form>}
         </div>}
-        {video?.ready && <p className="hint">{time(video.duration)} · {video.width} × {video.height}{video.audio ? '' : ' · No audio'}</p>}
+        {video?.ready && !remote && <p className="hint">{time(video.duration)} · {video.width} × {video.height}{video.audio ? '' : ' · No audio'}</p>}
+        {remote && <p className="hint">Twitch VOD · {video.scan_start === undefined ? 'range pending' :
+          `scanned ${time(video.scan_start)} – ${time(video.scan_end)}`} · <a href={video.url} target="_blank" rel="noreferrer">Open on Twitch</a></p>}
         {inspect?.state === 'failed' && <p className="error-text" role="alert">Couldn’t prepare this source. Try opening it again.</p>}
         {inspect && !terminal.includes(inspect.state) && <p className="hint" role="status">Preparing source…</p>}
       </div>
@@ -422,12 +499,11 @@ function App() {
       <button className="primary generate-button" disabled={!sourceReady || busy || generating || submitting}
         onClick={() => generate(settings)}>Generate clips</button>
       {(analysis || starting || requestFailed) && <div className="generation-feedback">
-        {showProgress && <div className={'generation-progress' + (step ? '' : ' indeterminate')}
+        {showProgress && <div className={'generation-progress' + (fraction === null ? ' indeterminate' : '')}
           role="progressbar" aria-label="Clip generation" aria-describedby="generation-status-text"
-          aria-valuemin={step ? 0 : undefined} aria-valuemax={step?.total}
-          aria-valuenow={step ? step.current - 1 : undefined}
-          aria-valuetext={step ? `${step.current - 1} of ${step.total} completed in this step` : undefined}>
-          <span style={step ? {width: (step.current - 1) * 100 / step.total + '%'} : undefined}/>
+          aria-valuemin={fraction === null ? undefined : 0} aria-valuemax={fraction === null ? undefined : 100}
+          aria-valuenow={fraction === null ? undefined : Math.round(fraction * 100)}>
+          <span style={fraction === null ? undefined : {width: fraction * 100 + '%'}}/>
         </div>}
         <div className="generation-status">
           <p id="generation-status-text" role={!showProgress && (requestFailed || analysis?.state === 'failed') ? 'alert' : 'status'}>
@@ -455,9 +531,9 @@ function App() {
           <input type="range" min="0" max="1" step=".05" value={settings.sensitivity}
             onChange={event => set('sensitivity', +event.target.value)}/>
         </label>
-        <ChatRegion key={vid} video={video} region={settings.region} ready={sourceReady}
-          setRegion={region => set('region', region)}/>
-        {settings.region && <label className="slider-label">Audio / chat weighting
+        {!remote && <ChatRegion key={vid} video={video} region={settings.region} ready={sourceReady}
+          setRegion={region => set('region', region)}/>}
+        {!remote && settings.region && <label className="slider-label">Audio / chat weighting
           <span>{Math.round(settings.audio_weight * 100)} / {Math.round(settings.chat_weight * 100)}</span>
           <input type="range" min="0" max="1" step=".05" value={settings.audio_weight}
             onChange={event => {
@@ -476,13 +552,13 @@ function App() {
           <button type="button" disabled={!hasMissingTweets || busy || reviewing || Boolean(clip)}
             title={clip ? 'Close the clip editor before retrying missing tweets.' : undefined}
             onClick={retryMissingTweets}>Retry missing tweets</button>
-          <button disabled={!sourceReady || busy || reviewing} onClick={() => action(async () => {
+          {!remote && <button disabled={!sourceReady || busy || reviewing} onClick={() => action(async () => {
             const edit = editorRef.current?.pendingEdits();
             if (edit) await api('/clips/' + clip.id + '/editor', edit, 'PUT');
             const result = await api(videoPath + '/clips', {start: 0, end: Math.min(30, video.duration)});
             setClipView('queue');
             setCid(queue.length ? '' : result.id);
-          })}>Manual clip</button>
+          })}>Manual clip</button>}
         </div>
       </div>
       <div className="editor-buttons clip-views" role="group" aria-label="Clip views">
@@ -498,13 +574,15 @@ function App() {
           <button type="button" aria-pressed={current?.id === item.id} disabled={busy || reviewing}
             onClick={() => selectClipView('saved', item.id)}>
             {item.title || (item.score === null ? 'Manual clip' : 'Clip') + ' ' + (index + 1)}
-            <small>{time(item.start)} – {time(item.end)}</small>
+            <small>{time(item.start + offsetOf(item.video_id))} – {time(item.end + offsetOf(item.video_id))}</small>
           </button>
         </li>)}
       </ul>}
-      {current ? <SuggestedClip key={current.id} clip={current} sourceRevision={video?.media_revision}
+      {current ? <SuggestedClip key={current.id} clip={current} sourceRevision={videoById[current.video_id]?.media_revision}
+        sourceOffset={offsetOf(current.video_id)}
         avatarId={data.avatar_id} index={clips.indexOf(current)} label={types[current.clip_type]?.[0]}
-        formatTime={time} selected={cid === current.id} sourceReady={sourceReady} busy={busy || reviewing}
+        formatTime={time} selected={cid === current.id} busy={busy || reviewing}
+        sourceReady={Boolean(videoById[current.video_id]?.ready && !videoById[current.video_id]?.source_error)}
         api={api} refresh={refresh} onPrepare={() => activePreview.current?.pause()}
         onPlay={element => {
           if (activePreview.current !== element) activePreview.current?.pause();
@@ -519,7 +597,8 @@ function App() {
         onDelete={() => reviewClip('trash')}/> :
         <p className="muted">{clipView === 'saved' ? 'Kept clips appear here.' : 'Review queue is empty.'}</p>}
     </section>}
-    {clip && <ClipEditor key={clip.id} clip={clip} avatarId={data.avatar_id} video={video} jobs={jobs} sourceReady={sourceReady}
+    {clip && <ClipEditor key={clip.id} clip={clip} avatarId={data.avatar_id} video={mediaVideo} jobs={mediaJobs}
+      sourceReady={mediaReady} sourceOffset={offsetOf(clip.video_id)}
       mediaUrl={mediaUrl} mediaSegment={clipPreview} needsPreview={needsPreview} previewJob={previewJob} failedPreview={failedPreview}
       ref={editorRef} reviewBusy={busy || reviewing} onClose={() => {
         setCid('');
@@ -531,7 +610,7 @@ function App() {
     {exports.length > 0 && <section className="panel">
       <div className="panelhead"><h2>Export history</h2></div>
       {exports.map(item => <div className="job" key={item.id}>
-        <div><strong>{time(item.start)} – {time(item.end)}</strong>
+        <div><strong>{time(item.start + offsetOf(item.video_id))} – {time(item.end + offsetOf(item.video_id))}</strong>
           <small> · {item.metadata.width} × {item.metadata.height}
             {item.options.editor?.layout === 'split' ? ' · Facecam + Main Video' : ''}
             {item.options.burn ? ' · Subtitles on' : ''}

@@ -34,6 +34,7 @@ from .llm import LocalModel, image_part
 from .branding import (BRAND_RENDER_VERSION, HOOK_ORIGIN, MAX_AVATAR_BYTES, PROFILE_ORIGIN,
                        avatar_id, decorative_counts, decorative_metadata, header_png, save_avatar, subtitle_center)
 from .detection import rank, rank_by_type
+from . import twitch
 from .editor import (
     Bounds, Caption, EditorEdits, EditorSettings, PostText, Region, clip_captions, portrait_graph,
     portrait_subtitles, source_captions,
@@ -120,10 +121,24 @@ def init_db():
         if c.execute('PRAGMA user_version').fetchone()[0] == 0:
             backfill_clip_tweets(c)
             c.execute('PRAGMA user_version=1')
+    # Only one backend holds the workspace lock, so nothing else is using temporary media.
+    for item in (ROOT / 'temp').iterdir():
+        shutil.rmtree(item, ignore_errors=True) if item.is_dir() else item.unlink(missing_ok=True)
+    interrupted = set()
     for job in all_rows('jobs'):
         if job['state'] not in TERMINAL:
             job.update(state='failed',error='Interrupted by application restart. Submit the job again.')
             put('jobs',job)
+            if job.get('kind') == 'twitch':
+                interrupted.add(job['video_id'])
+    if interrupted:
+        # Remove VOD windows an interrupted import downloaded but never turned into clips.
+        used = {clip['video_id'] for clip in all_rows('clips')}
+        with connect() as c:
+            for video in all_rows('videos'):
+                if video.get('parent') in interrupted and video['id'] not in used:
+                    (ROOT / 'sources' / video['id']).unlink(missing_ok=True)
+                    c.execute('DELETE FROM videos WHERE id=?', (video['id'],))
 
 
 def put(table, data):
@@ -153,8 +168,10 @@ def all_rows(table):
 
 
 def next_review_position(video_id):
+    # A Twitch import's clips sit on separate VOD windows but share one queue.
+    members = group_ids(video_id)
     return max((clip.get('review_position', 0) for clip in all_rows('clips')
-                if clip['video_id'] == video_id), default=0) + 1
+                if clip['video_id'] in members), default=0) + 1
 
 
 def file_identity(info):
@@ -287,6 +304,21 @@ class Settings(BaseModel):
     def valid(self):
         if self.min_length > self.max_length:
             raise ValueError('Minimum length must not exceed maximum')
+        return self
+
+
+class TwitchImport(Settings):
+    url: str = Field(min_length=1, max_length=300)
+    range_start: str | float | None = None
+    range_end: str | float | None = None
+
+    @model_validator(mode='after')
+    def valid_vod(self):
+        twitch.parse_vod_url(self.url)
+        self.range_start = twitch.parse_time(self.range_start)
+        self.range_end = twitch.parse_time(self.range_end)
+        if self.range_start is not None and self.range_end is not None and self.range_end <= self.range_start:
+            raise ValueError('The end time must come after the start time.')
         return self
 
 
@@ -518,18 +550,23 @@ def rank_candidates(video, settings, audio, chat, jid):
         except (RuntimeError, cv2.error, ValueError):
             candidate['visual'] = {}
     stage(jid, 'ranking ' + settings['clip_type'] + ' clips')
+    scores, judge_warning = judge_scores(candidates, settings['clip_type'], jid)
+    return rank_by_type(candidates, settings['clip_type'], scores)[:settings['count']], judge_warning or warning
+
+
+def judge_scores(candidates, clip_type, jid):
     scores = {}
-    if model_ready(ROOT):
-        for start in range(0, len(candidates), 4):
-            batch = candidates[start:start + 4]
-            try:
-                batch_scores = judge(model_call(jid, 90), batch, settings['clip_type'])
-                scores.update({start + i: score for i, score in batch_scores.items() if 0 <= i < len(batch)})
-            except (RuntimeError, OSError, ValueError) as error:
-                log.warning('Local clip judge unavailable: %s', error)
-                warning = 'Some clips used transcript and visual cues without the local language model.'
-                break
-    return rank_by_type(candidates, settings['clip_type'], scores)[:settings['count']], warning
+    if not model_ready(ROOT):
+        return scores, None
+    for start in range(0, len(candidates), 4):
+        batch = candidates[start:start + 4]
+        try:
+            batch_scores = judge(model_call(jid, 90), batch, clip_type)
+            scores.update({start + i: score for i, score in batch_scores.items() if 0 <= i < len(batch)})
+        except (RuntimeError, OSError, ValueError) as error:
+            log.warning('Local clip judge unavailable: %s', error)
+            return scores, 'Some clips used transcript and visual cues without the local language model.'
+    return scores, None
 
 
 def encode_preview(source, target, jid, segment=None):
@@ -597,9 +634,10 @@ def suggested_post(captions, note='', jid=None, visual=None, details=None, game=
 
 
 def generated_clip_label(clip):
-    seconds = int(clip['start'])
+    # Clips from a Twitch VOD window are labelled with their time in the VOD.
+    seconds = int(clip['start'] + clip.get('source_offset', 0))
     label = TYPE_LABELS.get(clip.get('clip_type'), 'Suggested clip')
-    return f'{label} at {seconds // 60}:{seconds % 60:02}'
+    return f'{label} at {clock(seconds) if seconds >= 3600 else f"{seconds // 60}:{seconds % 60:02}"}'
 
 
 def fallback_clip_details(record, visual):
@@ -848,6 +886,203 @@ def render_card_media(clip, video, asset, jid=None):
     return path
 
 
+def group_ids(video_id):
+    """A recording and the VOD windows imported under it share one review queue."""
+    videos = all_rows('videos')
+    parent = next((video.get('parent') for video in videos if video['id'] == video_id), None) or video_id
+    return {parent, *(video['id'] for video in videos if video.get('parent') == parent)}
+
+
+def build_clip_record(j, v, s, candidate, records, can_draft, step):
+    """Turn one ranked candidate on video v into a ClipFrenzy clip with captions, details, and a tweet."""
+    jid = j['id']
+    segments = candidate.pop('transcript')
+    has_transcript = candidate.pop('has_transcript')
+    visual = candidate.pop('visual')
+    captions = clip_captions(segments, 0, candidate['end'] - candidate['start'])
+    record = dict(id=uuid.uuid4().hex, video_id=v['id'], job_id=jid, created=j['created'],
+                  clip_type=s['clip_type'], game=s.get('game') or DEFAULT_GAME, captions=captions,
+                  revision=0, **candidate)
+    if has_transcript:
+        offset = candidate['start']
+        record.update(transcribed=True, source_captions=[
+            dict(c, start=c['start'] + offset, end=c['end'] + offset) for c in captions
+        ])
+    record.update(fallback_clip_details(record, visual))
+    transcript = tweet_transcript(captions)
+    record['visual_context'] = visual
+    record['gallery_title'] = record['title']
+    details = {}
+    if can_draft:
+        stage(jid, 'describing and writing clip tweets', step=step)
+        if LLM.sees_images() or len(tweet_anchors(transcript)) >= 2 or visual.get('screen_text'):
+            ask = model_call(jid, AUTO_TWEET_DEADLINE_SECONDS)
+            try:
+                wait_for_drafting(ask)
+                try:
+                    details = describe_selection(v, record['start'], record['end'], transcript, visual,
+                                                 record['game'], ask, jid)
+                finally:
+                    POST_DRAFT_LOCK.release()
+            except InterruptedError:
+                raise
+            except (RuntimeError, OSError, ValueError) as error:
+                log.warning('Clip description draft failed: %s', error)
+    record.update({key: details[key] for key in ('title', 'overview') if details.get(key)})
+    title = ' '.join(tweet_words(details.get('title', '')))
+    if title and f' {title} ' not in f" {' '.join(tweet_words(transcript))} ":
+        record['gallery_title'] = details['title']
+    recent = [item['editor']['hook'] for item in records if item['editor']['hook']]
+    tone = s.get('tweet_tone', 'witty')
+    draft = draft_clip_tweet(record, transcript, visual, tone=tone, recent=recent, jid=jid, automatic=True)
+    record['editor'] = branded_editor(draft.text, captions, tone)
+    record['suggested_post'] = draft.suggested_post()
+    return record
+
+
+def save_generated_clips(jid, records, warning, video_id, **result):
+    """Finish a generation job and append its clips to the end of the shared review queue."""
+    with JOB_LOCK:
+        check(jid)
+        current = get('jobs', jid)
+        current.update(state='completed', progress=1, step=None, updated=time.time(),
+                       result_count=len(records), warning=warning, **result)
+        for position, record in enumerate(records, next_review_position(video_id)):
+            record['review_position'] = position
+        with connect() as db:
+            db.executemany('INSERT INTO clips VALUES (?,?)',
+                           ((record['id'], json.dumps(record)) for record in reversed(records)))
+            db.execute('UPDATE jobs SET data=? WHERE id=?', (json.dumps(current), jid))
+
+
+TWITCH_PAD = 15
+
+
+def clock(seconds):
+    seconds = int(seconds)
+    return f'{seconds // 3600}:{seconds // 60 % 60:02}:{seconds % 60:02}'
+
+
+def import_twitch_vod(j):
+    """Scan a VOD's audio, rank highlights, fetch only their video, and queue them as clips."""
+    jid = j['id']
+    s = {'clip_type': 'best', **j['settings']}
+    stage(jid, 'resolving VOD')
+    parent = get('videos', j['video_id'])
+    streams = twitch.resolve(parent['url'])
+    check(jid)
+    start = min(parent.get('range_start') or 0, streams.duration)
+    end = min(parent.get('range_end') or streams.duration, streams.duration)
+    if end - start < 5:
+        raise RuntimeError('Choose a time range that covers at least 5 seconds of the VOD.')
+    with JOB_LOCK:
+        parent = get('videos', parent['id'])
+        span = '' if (start, end) == (0, streams.duration) else f' ({clock(start)}–{clock(end)})'
+        parent.update(name=f'Twitch: {streams.title}' + (f' · {streams.channel}' if streams.channel else '') + span,
+                      title=streams.title, channel=streams.channel, vod_duration=streams.duration,
+                      scan_start=start, scan_end=end)
+        put('videos', parent)
+
+    # A rescan with different settings reuses the loudness of the same range.
+    key = hashlib.sha256(json.dumps(['twitch-audio-v1', streams.vod_id, round(start, 3), round(end, 3)]).encode())
+    cached = ROOT / 'cache' / f'{key.hexdigest()}.json'
+    if cached.is_file():
+        audio = json.loads(cached.read_text())
+    else:
+        reported = [-1.0]
+
+        def scanned(fraction):
+            if fraction - reported[0] >= .01 or fraction >= 1:
+                reported[0] = fraction
+                stage(jid, 'scanning VOD audio', round(fraction, 3))
+
+        scanned(0)
+        audio = twitch.scan_audio(streams.audio_url, start, end - start, check=lambda: check(jid),
+                                  progress=scanned, headers=streams.headers)
+        cached.write_text(json.dumps(audio))
+    if not audio:
+        raise RuntimeError('This part of the VOD has no readable audio.')
+
+    count = s['count']
+    candidates = rank(audio, None, end - start,
+                      dict(s, count=min(60, max(count + 4, count * 2)), audio_weight=1, chat_weight=0))
+    for candidate in candidates:
+        for field in ('start', 'end', 'event'):
+            candidate[field] = round(candidate[field] + start, 3)
+    warning = None
+    if candidates:
+        stage(jid, 'reading candidate transcripts')
+        # Transcribe from the audio stream: no video is downloaded for candidates that won't be kept.
+        source = {'id': f'twitch-{streams.vod_id}', 'path': streams.audio_url, 'audio': True}
+        try:
+            tracks = transcribe_candidates(source, candidates, jid)
+        except (RuntimeError, OSError, ValueError) as error:
+            log.warning('Candidate transcription unavailable: %s', error)
+            tracks = {}
+            warning = 'Local Whisper was unavailable. Ranking used audio peaks only.'
+        for index, candidate in enumerate(candidates):
+            candidate.update(transcript=tracks.get(index, []), has_transcript=index in tracks, visual={})
+        stage(jid, 'ranking ' + s['clip_type'] + ' clips')
+        scores, judge_warning = judge_scores(candidates, s['clip_type'], jid)
+        warning = warning or judge_warning
+    ranked = rank_by_type(candidates, s['clip_type'], scores)[:count] if candidates else []
+
+    created = []
+    try:
+        windows = []
+        for index, candidate in enumerate(ranked, 1):
+            stage(jid, f'fetching {streams.video_label} video', step={'current': index, 'total': len(ranked)})
+            ident = uuid.uuid4().hex
+            target = ROOT / 'sources' / ident
+            created.append(ident)
+            with TemporaryDirectory(dir=ROOT / 'temp') as folder:
+                offset = twitch.fetch_window(
+                    streams.video_url, max(0, candidate['start'] - TWITCH_PAD),
+                    min(streams.duration, candidate['end'] + TWITCH_PAD), Path(folder), target,
+                    run=lambda args: run(args, jid), check=lambda: check(jid), progress=lambda fraction: None,
+                    headers=streams.headers)
+            metadata = probe(target, jid)
+            window = dict(id=ident, name=f'{streams.title} {clock(candidate["start"])}.mp4', parent=parent['id'],
+                          kind='twitch-window', vod_id=streams.vod_id, vod_offset=offset,
+                          quality=streams.video_label, path=f'sources/{ident}', ready=True,
+                          created=time.time(), **metadata)
+            put('videos', window)
+            # Clip times become relative to the downloaded window.
+            local = dict(candidate)
+            local['start'] = max(0.0, candidate['start'] - offset)
+            local['end'] = min(metadata['duration'], candidate['end'] - offset)
+            if local['end'] - local['start'] < 1:
+                raise RuntimeError(f'Twitch returned video that doesn’t cover {clock(candidate["start"])}.')
+            local['event'] = min(local['end'], max(local['start'], candidate['event'] - offset))
+            local['source_offset'] = offset
+            # Media steps need the resolved file path, as for any other source.
+            windows.append((source_video(ident), local))
+
+        import cv2
+        detector = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
+        read_text = shutil.which('tesseract') is not None
+        can_draft = model_ready(ROOT)
+        records = []
+        for index, (window, local) in enumerate(windows, 1):
+            check(jid)
+            try:
+                local['visual'] = read_visual_context(window, local, None, detector, read_text, jid)
+            except (RuntimeError, cv2.error, ValueError):
+                local['visual'] = {}
+            records.append(build_clip_record(j, window, s, local, records, can_draft,
+                                             step={'current': index, 'total': len(windows)}))
+        save_generated_clips(jid, records, warning, parent['id'],
+                             vod={'title': streams.title, 'quality': streams.video_label,
+                                  'scan_start': start, 'scan_end': end})
+    except BaseException:
+        # Leave nothing behind from a cancelled or failed import.
+        with connect() as db:
+            for ident in created:
+                (ROOT / 'sources' / ident).unlink(missing_ok=True)
+                db.execute('DELETE FROM videos WHERE id=?', (ident,))
+        raise
+
+
 def process(j):
     jid=j['id']; check(jid)
     if j['kind']=='inspect':
@@ -893,64 +1128,15 @@ def process(j):
         if s['region'] and s['chat_weight']>0:
             stage(jid,'analyzing chat'); chat=cached_signal(v, 'chat', s['region'], jid)
         ranked, warning = rank_candidates(v, s, audio, chat, jid)
-        records = []
         can_draft = model_ready(ROOT)
-        total = len(ranked)
+        records = []
         for index, candidate in enumerate(ranked, 1):
             check(jid)
-            segments = candidate.pop('transcript')
-            has_transcript = candidate.pop('has_transcript')
-            visual = candidate.pop('visual')
-            captions = clip_captions(segments, 0, candidate['end'] - candidate['start'])
-            record = dict(id=uuid.uuid4().hex, video_id=v['id'], job_id=jid, created=j['created'],
-                          clip_type=s['clip_type'], game=s.get('game') or DEFAULT_GAME, captions=captions,
-                          revision=0, **candidate)
-            if has_transcript:
-                offset = candidate['start']
-                record.update(transcribed=True, source_captions=[
-                    dict(c, start=c['start'] + offset, end=c['end'] + offset) for c in captions
-                ])
-            record.update(fallback_clip_details(record, visual))
-            transcript = tweet_transcript(captions)
-            record['visual_context'] = visual
-            record['gallery_title'] = record['title']
-            details = {}
-            if can_draft:
-                stage(jid, 'describing and writing clip tweets', step={'current': index, 'total': total})
-                if LLM.sees_images() or len(tweet_anchors(transcript)) >= 2 or visual.get('screen_text'):
-                    ask = model_call(jid, AUTO_TWEET_DEADLINE_SECONDS)
-                    try:
-                        wait_for_drafting(ask)
-                        try:
-                            details = describe_selection(v, record['start'], record['end'], transcript, visual,
-                                                         record['game'], ask, jid)
-                        finally:
-                            POST_DRAFT_LOCK.release()
-                    except InterruptedError:
-                        raise
-                    except (RuntimeError, OSError, ValueError) as error:
-                        log.warning('Clip description draft failed: %s', error)
-            record.update({key: details[key] for key in ('title', 'overview') if details.get(key)})
-            title = ' '.join(tweet_words(details.get('title', '')))
-            if title and f' {title} ' not in f" {' '.join(tweet_words(transcript))} ":
-                record['gallery_title'] = details['title']
-            recent = [record['editor']['hook'] for record in records if record['editor']['hook']]
-            tone = s.get('tweet_tone', 'witty')
-            draft = draft_clip_tweet(record, transcript, visual, tone=tone, recent=recent, jid=jid, automatic=True)
-            record['editor'] = branded_editor(draft.text, captions, tone)
-            record['suggested_post'] = draft.suggested_post()
-            records.append(record)
-        with JOB_LOCK:
-            check(jid)
-            current = get('jobs', jid)
-            current.update(state='completed', progress=1, step=None, updated=time.time(),
-                           result_count=len(records), warning=warning)
-            for position, record in enumerate(records, next_review_position(v['id'])):
-                record['review_position'] = position
-            with connect() as db:
-                db.executemany('INSERT INTO clips VALUES (?,?)',
-                               ((record['id'], json.dumps(record)) for record in reversed(records)))
-                db.execute('UPDATE jobs SET data=? WHERE id=?', (json.dumps(current), jid))
+            records.append(build_clip_record(j, v, s, candidate, records, can_draft,
+                                             step={'current': index, 'total': len(ranked)}))
+        save_generated_clips(jid, records, warning, v['id'])
+    elif j['kind'] == 'twitch':
+        import_twitch_vod(j)
     elif j['kind']=='transcribe':
         stage(jid,'transcribing'); clip=j['clip']; v=source_video(clip['video_id'])
         if not v['audio']: raise RuntimeError('This video has no audio track. You can still edit captions manually.')
@@ -1078,7 +1264,8 @@ def worker():
             j=get('jobs',jid)
             detail = e.detail if isinstance(e, HTTPException) else str(e)
             video_id = j.get('video_id') or j.get('clip', {}).get('video_id')
-            if video_id and not isinstance(e, HTTPException):
+            # A VOD import has no source file, so a missing file isn't the cause of its failure.
+            if video_id and j['kind'] != 'twitch' and not isinstance(e, HTTPException):
                 try:
                     source_video(video_id)
                 except HTTPException as source_error:
@@ -1138,11 +1325,14 @@ def workspace_clip(clip):
 def workspace():
     videos = []
     for video in all_rows('videos'):
-        try:
-            source_stat(video)
-        except HTTPException as exc:
-            video['source_error'] = exc.detail
-        video['full_preview'] = not video.get('local') and managed_preview(video).is_file()
+        if video.get('kind') != 'twitch':
+            try:
+                source_stat(video)
+            except HTTPException as exc:
+                video['source_error'] = exc.detail
+        # Imported VOD windows are browser-ready H.264 MP4s and need no preview proxy.
+        video['full_preview'] = video.get('kind') == 'twitch-window' or (
+            not video.get('local') and managed_preview(video).is_file())
         excerpt = video.get('clip_preview')
         if excerpt and not clip_preview_path(excerpt['id']).is_file():
             video.pop('clip_preview')
@@ -1359,7 +1549,8 @@ def fill_shared_post(clip, data):
 @app.post('/api/videos/{ident}/retry-missing-tweets')
 def retry_missing_tweets(ident: str):
     get('videos', ident)
-    clips = [clip for clip in all_rows('clips') if clip['video_id'] == ident]
+    members = group_ids(ident)
+    clips = [clip for clip in all_rows('clips') if clip['video_id'] in members]
     recent = [editor['hook'] for clip in clips if (editor := clip.get('editor') or {}).get('hook', '').strip()]
     drafts = []
     # Draft without holding the job lock: each clip can take several seconds.
@@ -1479,9 +1670,32 @@ def clip_preview_media(ident: str, preview_id: str):
         raise HTTPException(404, 'Clip preview is missing. Generate it again.')
     return FileResponse(path, media_type='video/mp4', headers={'Cache-Control': 'no-store'})
 
+@app.post('/api/twitch')
+def import_twitch(data: TwitchImport):
+    vod_id = twitch.parse_vod_url(data.url)
+    ident = uuid.uuid4().hex
+    settings = data.model_dump(exclude={'url', 'range_start', 'range_end'})
+    settings.update(audio_weight=1, chat_weight=0, region=None)
+    with JOB_LOCK:
+        put('videos', dict(id=ident, name=f'Twitch VOD {vod_id}', kind='twitch',
+                           url=f'https://www.twitch.tv/videos/{vod_id}', vod_id=vod_id,
+                           range_start=data.range_start, range_end=data.range_end,
+                           ready=True, created=time.time(), settings=settings))
+        return submit('twitch', video_id=ident, settings=settings)
+
+
 @app.post('/api/videos/{ident}/analyze')
 def analyze(ident:str,settings:Settings):
     with JOB_LOCK:
+        saved = get('videos', ident)
+        if saved.get('kind') == 'twitch':
+            # Generating again rescans the same VOD range with the new settings.
+            if any(job['state'] not in TERMINAL and job.get('video_id') == ident for job in all_rows('jobs')):
+                raise HTTPException(409, 'Wait for the current import to finish.')
+            options = dict(settings.model_dump(), audio_weight=1, chat_weight=0, region=None)
+            saved['settings'] = options
+            put('videos', saved)
+            return submit('twitch', video_id=ident, settings=options)
         v=source_video(ident)
         if not v.get('ready'): raise HTTPException(409,'Wait for inspection to complete')
         saved = get('videos', ident)
@@ -1660,8 +1874,9 @@ def regenerate_video_tweet(ident: str, edit: TweetDraftRequest):
         raise HTTPException(422, 'Shorten the selection before regenerating the on-video tweet.')
     tone = edit.tone or edit.editor.tweet_tone
     same_trim = (edit.start, edit.end) == (clip['start'], clip['end'])
+    members = group_ids(clip['video_id'])
     recent = [(item.get('editor') or {}).get('hook', '') for item in all_rows('clips')
-              if item['video_id'] == clip['video_id'] and item['id'] != ident]
+              if item['video_id'] in members and item['id'] != ident]
     # The saved overview describes the saved selection. Describe pending edits from their own frames and dialogue.
     pending_context = not same_trim or transcript != tweet_transcript(clip['captions'])
     draft = draft_clip_tweet(clip, transcript, clip.get('visual_context') if same_trim else None,

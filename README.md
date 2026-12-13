@@ -49,6 +49,12 @@ To use a different GGUF, set `CLIPPER_TEXT_MODEL`, plus `CLIPPER_MMPROJ` for a v
 2. Choose **Best moments**, **Funny reactions**, or **Gameplay highlights**, enter the **Game** (default **GTA 6**), and pick a **Tweet tone**. The default is **Witty**. Click **Generate clips**. Clipper ranks candidate peaks, describes each clip from its frames and dialogue, and drafts a short tweet in a gamer's voice from that description, the trimmed captions, and any saved scene note. The tweet and its one or two relevant hashtags go on the ClipFrenzy video and into the suggested TikTok caption before the preview opens. Open **Advanced** to change detection settings or mark the chat region on a still. **Cancel** and **Retry** appear beside the progress status when applicable.
 3. **Review queue** shows one clip at a time for the selected recording, with a playable 9:16 preview, source timestamps, an overview, and the on-video tweet. **Keep** saves pending edits and moves the clip to **Saved clips**. **Skip** saves edits and sends the clip to the back of the queue. **Trash** deletes the clip record and preserves the source and existing exports. Queue order and saved clips persist across reloads. New generations append to the queue.
 
+### Import a Twitch VOD
+
+Use this only for public VODs you have permission to process. Click **Import Twitch VOD**, paste a link like `https://www.twitch.tv/videos/123456789`, and optionally enter a **Start** and **End** (`1:02:03`, `62:03`, `1h2m3s`, or seconds; blank means the start or end of the VOD). Set **Clips**, then click **Scan VOD**. Clipper resolves the VOD with yt-dlp and streams its audio-only rendition to measure loudness without saving it. The progress bar shows how much of the range has been scanned. It ranks peaks with the same highlight detector as local videos, transcribes and ranks candidates from that audio stream, then downloads only the HLS segments around each kept clip (15 s of padding, rounded out to Twitch's 10 s segments) at up to 1080p. Those clips join the same review queue, tweet drafting, editor, and MP4 export as uploaded videos. Card and editor times are VOD times, and **Open on Twitch** links to the VOD.
+
+**Cancel** stops the scan or download and deletes any windows already fetched. Temporary segment files are removed after each window and on restart. **Generate clips** on an imported VOD rescans the same range with new settings, reusing the cached loudness. Chat-region detection and manual clips aren't available for VODs. Subscriber-only, deleted, and still-live streams can't be imported.
+
 Use **Retry missing tweets** to fill blank ClipFrenzy tweets on clips from the selected recording. This drafts with the local model and preserves existing tweets, manually cleared tweets, and manually saved TikTok captions.
 
 ### Edit a clip
@@ -78,12 +84,14 @@ TikTok Inbox upload requires a registered developer app with the Content Posting
 - `backend/app/main.py`: validated API, SQLite records, one sequential background worker, process lifecycle, media operations and safe managed-file endpoints.
 - `backend/app/detection.py`: peak detection and clip-type scoring.
 - `backend/app/context.py`: prompts and structured results for clip descriptions, tweets, captions, and ranking.
+- `backend/app/twitch.py`: Twitch VOD links, yt-dlp stream lookup, streamed audio scans, and segment downloads for selected windows.
 - `backend/app/llm.py`: the persistent local `llama-server` used for text and image prompts.
 - `backend/app/transcribe.py`: isolated cancellable Whisper inference/model download subprocess.
 - `backend/app/editor.py`: saved edit models and portrait framing and subtitle filters.
 - `backend/app/branding.py`: ClipFrenzy profile, post artwork, and decorative metadata used by previews and exports.
 - `frontend/src/main.jsx`, `SuggestedClip.jsx`, `ClipEditor.jsx`, and `PrepareTikTokPost.jsx`: generation workspace, result cards, editor, and TikTok dialog.
 - `backend/tests/test_workflow.py`: synthetic media and API integration tests.
+- `backend/tests/test_twitch.py`: VOD link and time parsing, playlists, audio scans, and import, rescan, and cancellation with Twitch mocked.
 
 SQLite uses WAL and one JSON record per entity in videos/clips/jobs/exports tables. Jobs are stored before queueing. On startup, the backend locks its workspace before opening SQLite and marking interrupted jobs failed. The lock is held until the worker stops. Use one Uvicorn worker and avoid development reload during ongoing jobs. The in-memory queue dispatches work. Interrupted jobs require explicit resubmission.
 
@@ -92,7 +100,7 @@ Default data layout:
 ```
 backend/data/
   clipper.sqlite3
-  sources/   # immutable uploaded originals, generated internal names
+  sources/   # immutable uploaded originals and downloaded VOD windows, generated internal names
   cache/     # source and clip previews, posters, signal summaries, transcripts
   models/    # optional local drafting model
   branding/  # current ClipFrenzy picture and earlier versions used by exports
