@@ -108,7 +108,7 @@ function generationMessage(job, readyCount, step) {
   if (job.state === 'failed') return 'Couldn’t generate clips.';
   if (job.state === 'cancelled') return 'Generation cancelled.';
   if (job.state === 'queued') return 'Waiting to start…';
-  if (job.state === 'writing clip tweets') {
+  if (job.state === 'writing clip tweets' || job.state === 'describing and writing clip tweets') {
     const phase = 'Writing clip tweets';
     return step ? `${phase} · ${step.current} of ${step.total}` : phase + '…';
   }
