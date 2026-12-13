@@ -301,3 +301,85 @@ def test_fetch_window_downloads_covering_segments_and_reports_their_vod_time(tmp
                                 check=lambda: (_ for _ in ()).throw(InterruptedError()), progress=reports.append)
     finally:
         server.shutdown()
+
+
+def window_sizes(video_id):
+    windows = [v for v in all_rows('videos') if v.get('parent') == video_id]
+    return windows, sum((main.ROOT / 'sources' / w['id']).stat().st_size for w in windows)
+
+
+def test_remove_completed_import_keeps_exported_mp4s(tmp_path, monkeypatch):
+    mock_import(monkeypatch, tmp_path, scan=four_peaks)
+    with TestClient(app) as client:
+        others = {c['id'] for c in all_rows('clips')}
+        job = client.post('/api/twitch', json={'url': 'https://www.twitch.tv/videos/42', 'range_start': 200,
+                                               'range_end': 440, 'count': 3}).json()
+        assert wait(client, job['id'])['state'] == 'completed'
+        parent = job['video_id']
+        clips = import_clips(parent)
+        client.put(f'/api/clips/{clips[0]["id"]}/review',
+                   json={'decision': 'kept', 'hook': 'Who parked the getaway car in the pool 😂'}).raise_for_status()
+        export = client.post(f'/api/clips/{clips[0]["id"]}/export', json={})
+        assert export.status_code == 200, export.text
+        export = export.json()
+        assert wait(client, export['id'])['state'] == 'completed'
+        windows, used = window_sizes(parent)
+
+        summary = client.get(f'/api/videos/{parent}/removal').json()
+        assert summary == {'name': get('videos', parent)['name'], 'clips': 3, 'kept': 1, 'windows': 3,
+                           'window_bytes': used, 'exports': 1, 'blocked': None}
+        removed = client.delete(f'/api/videos/{parent}').json()
+        assert removed == {'removed': parent, 'clips': 3, 'windows': 3, 'freed_bytes': used, 'exports': 1}
+
+        assert not any((main.ROOT / 'sources' / w['id']).exists() for w in windows)
+        ids = {parent, *(w['id'] for w in windows)}
+        state = client.get('/api/workspace').json()
+        assert not ids & {v['id'] for v in state['videos']}
+        assert not ids & {c['video_id'] for c in state['clips']}
+        assert {c['id'] for c in state['clips']} >= others
+        assert not [j for j in state['jobs'] if j.get('video_id') in ids or j.get('clip', {}).get('video_id') in ids]
+        # The export stays listed and downloadable, with its VOD time and source name.
+        item, = [e for e in state['exports'] if e['id'] == export['id']]
+        assert item['source_removed'] and item['source_name'].startswith('Twitch: FAMILY FRIENDLY GTA 6!')
+        assert item['vod_offset'] == next(w['vod_offset'] for w in windows if w['id'] == item['video_id'])
+        out = client.get(f'/api/exports/{export["id"]}/download')
+        assert out.status_code == 200 and out.content[4:8] == b'ftyp'
+        assert client.get(f'/api/videos/{parent}/removal').status_code == 404
+
+
+def test_remove_waits_for_a_running_import_then_removes_its_finished_clips(tmp_path, monkeypatch):
+    fetched = []
+    mock_import(monkeypatch, tmp_path, fetched=fetched, scan=four_peaks)
+    entered, release = pause_on_fetch(monkeypatch, fetched, 2)
+    with TestClient(app) as client:
+        job = client.post('/api/twitch', json={'url': 'https://www.twitch.tv/videos/42', 'range_start': 200,
+                                               'range_end': 440, 'count': 3}).json()
+        parent = job['video_id']
+        assert entered.wait(20)
+        message = 'This import is still running. Cancel it first, then remove it.'
+        assert client.get(f'/api/videos/{parent}/removal').json()['blocked'] == message
+        refused = client.delete(f'/api/videos/{parent}')
+        assert refused.status_code == 409 and refused.json()['detail'] == message
+        assert len(import_clips(parent)) == 1 and fetched[0]['target'].is_file()
+
+        client.post(f'/api/jobs/{job["id"]}/cancel')
+        release.set()
+        assert wait(client, job['id'])['state'] == 'cancelled'
+        windows, used = window_sizes(parent)
+        summary = client.get(f'/api/videos/{parent}/removal').json()
+        assert (summary['clips'], summary['windows'], summary['window_bytes'], summary['exports'],
+                summary['blocked']) == (1, 1, used, 0, None)
+        assert client.delete(f'/api/videos/{parent}').json()['freed_bytes'] == used
+        assert not any(f['target'].exists() for f in fetched)
+        assert not import_clips(parent) and parent not in {v['id'] for v in all_rows('videos')}
+
+
+def test_only_vod_imports_can_be_removed(tmp_path):
+    with TestClient(app) as client:
+        local = tmp_path / 'local.mp4'
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=160x90:rate=5:duration=2',
+                        '-pix_fmt', 'yuv420p', str(local)], check=True)
+        video = client.post('/api/videos/local', json={'path': str(local)}).json()['video_id']
+        assert client.get(f'/api/videos/{video}/removal').status_code == 400
+        assert client.delete(f'/api/videos/{video}').status_code == 400
+        assert local.is_file()

@@ -24,6 +24,9 @@ const time = s => {
     ':' + seconds : Math.floor(tenths / 600) + ':' + seconds;
 };
 
+const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
+const size = bytes => bytes >= 1e9 ? (bytes / 1e9).toFixed(2) + ' GB' : Math.round(bytes / 1e6) + ' MB';
+
 async function api(path, body, method = 'POST') {
   const form = body instanceof FormData;
   const response = await fetch('/api' + path, {
@@ -168,6 +171,7 @@ function App() {
   const [unsupported, setUnsupported] = useState('');
   const [failedPreview, setFailedPreview] = useState('');
   const [twitchForm, setTwitchForm] = useState(false);
+  const [removal, setRemoval] = useState(null);
   const [twitch, setTwitch] = useState({url: '', range_start: '', range_end: '', count: 5});
   const upload = useRef(null);
   const localPath = useRef(null);
@@ -192,6 +196,8 @@ function App() {
   const clip = current?.id === cid ? current : undefined;
   const jobs = data.jobs.filter(j => members.has(j.video_id) || members.has(j.clip?.video_id));
   const exports = data.exports.filter(e => members.has(e.video_id));
+  // Exports outlive a removed VOD import and stay downloadable here.
+  const removedExports = data.exports.filter(e => e.source_removed);
   const sourceReady = Boolean(video?.ready && !video.source_error);
   // The editor plays the clip's own source: for an imported clip, its downloaded window.
   const mediaVideo = (clip && videoById[clip.video_id]) || video;
@@ -247,6 +253,7 @@ function App() {
     else url.searchParams.delete('video');
     window.history.replaceState(null, '', url);
     setVid(id);
+    setRemoval(null);
     setCid('');
     setClipView('queue');
     setSavedId('');
@@ -335,6 +342,17 @@ function App() {
     } finally {
       setSubmitting('');
     }
+  }
+
+  function askRemoval() {
+    action(async () => setRemoval({id: vid, ...await api('/videos/' + vid + '/removal', undefined, 'GET')}));
+  }
+
+  function removeImport() {
+    action(async () => {
+      await api('/videos/' + vid, undefined, 'DELETE');
+      selectSource('');
+    });
   }
 
   function importTwitch(event) {
@@ -484,7 +502,23 @@ function App() {
         </div>}
         {video?.ready && !remote && <p className="hint">{time(video.duration)} · {video.width} × {video.height}{video.audio ? '' : ' · No audio'}</p>}
         {remote && <p className="hint">Twitch VOD · {video.scan_start === undefined ? 'range pending' :
-          `scanned ${time(video.scan_start)} – ${time(video.scan_end)}`} · <a href={video.url} target="_blank" rel="noreferrer">Open on Twitch</a></p>}
+          `scanned ${time(video.scan_start)} – ${time(video.scan_end)}`} · <a href={video.url} target="_blank" rel="noreferrer">Open on Twitch</a>
+          {' '}<button type="button" className="review-trash remove-import" disabled={busy || removal?.id === vid}
+            onClick={askRemoval}>Remove VOD import</button></p>}
+        {remote && removal?.id === vid && <div className="removal-confirm" role="alertdialog" aria-labelledby="removal-text">
+          {removal.blocked ? <>
+            <p id="removal-text">{removal.blocked}</p>
+            <div className="local-open-actions"><button type="button" onClick={() => setRemoval(null)}>OK</button></div>
+          </> : <>
+            <p id="removal-text">Remove this import? This deletes {plural(removal.clips, 'clip')}
+              {removal.kept ? ` (${removal.kept} saved)` : ''} and {plural(removal.windows, 'downloaded window')} using
+              {' '}{size(removal.window_bytes)}.{removal.exports ? ` ${plural(removal.exports, 'exported MP4')} will stay downloadable in Export history.` : ''}</p>
+            <div className="local-open-actions">
+              <button type="button" className="review-trash" disabled={busy} onClick={removeImport}>Remove import</button>
+              <button type="button" disabled={busy} onClick={() => setRemoval(null)}>Keep import</button>
+            </div>
+          </>}
+        </div>}
         {inspect?.state === 'failed' && <p className="error-text" role="alert">Couldn’t prepare this source. Try opening it again.</p>}
         {inspect && !terminal.includes(inspect.state) && <p className="hint" role="status">Preparing source…</p>}
       </div>
@@ -627,6 +661,16 @@ function App() {
             {item.options.editor?.layout === 'split' ? ' · Facecam + Main Video' : ''}
             {item.options.burn ? ' · Subtitles on' : ''}
           </small>
+        </div>
+        <a className="button" href={'/api/exports/' + item.id + '/download'}>Download MP4</a>
+      </div>)}
+    </section>}
+    {removedExports.length > 0 && <section className="panel" aria-labelledby="removed-exports-heading">
+      <div className="panelhead"><h2 id="removed-exports-heading">Export history · removed VOD imports</h2></div>
+      {removedExports.map(item => <div className="job" key={item.id}>
+        <div><strong>{item.title || 'Exported clip'}</strong>
+          <small> · {item.source_name} · {time(item.start + item.vod_offset)} – {time(item.end + item.vod_offset)}
+            {' '}· {item.metadata.width} × {item.metadata.height}</small>
         </div>
         <a className="button" href={'/api/exports/' + item.id + '/download'}>Download MP4</a>
       </div>)}

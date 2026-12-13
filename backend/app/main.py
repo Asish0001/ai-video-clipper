@@ -1695,6 +1695,77 @@ def import_twitch(data: TwitchImport):
         return submit('twitch', video_id=ident, settings=settings)
 
 
+def vod_import(ident):
+    """A Twitch import with its downloaded windows, their clips and exports, and its unfinished jobs."""
+    parent = get('videos', ident)
+    if parent.get('kind') != 'twitch':
+        raise HTTPException(400, 'Only Twitch VOD imports can be removed.')
+    windows = [video for video in all_rows('videos') if video.get('parent') == ident]
+    ids = {ident, *(window['id'] for window in windows)}
+    clips = [clip for clip in all_rows('clips') if clip['video_id'] in ids]
+    exports = [item for item in all_rows('exports') if item['video_id'] in ids]
+    active = [job for job in all_rows('jobs') if job['state'] not in TERMINAL and
+              (job.get('video_id') in ids or job.get('clip', {}).get('video_id') in ids)]
+    return parent, windows, clips, exports, active
+
+
+def window_files(window):
+    """The downloaded window and the previews made from it."""
+    files = [ROOT / 'sources' / window['id'], managed_preview(window)]
+    if excerpt := window.get('clip_preview'):
+        files.append(clip_preview_path(excerpt['id']))
+    return files
+
+
+def removal_block(active):
+    if any(job['kind'] == 'twitch' for job in active):
+        return 'This import is still running. Cancel it first, then remove it.'
+    if active:
+        return 'Wait for this import’s exports and previews to finish, then remove it.'
+    return None
+
+
+@app.get('/api/videos/{ident}/removal')
+def removal_summary(ident: str):
+    with JOB_LOCK:
+        parent, windows, clips, exports, active = vod_import(ident)
+        return dict(name=parent['name'], clips=len(clips),
+                    kept=sum(clip.get('review_status') == 'kept' for clip in clips), windows=len(windows),
+                    window_bytes=sum(path.stat().st_size for window in windows for path in window_files(window)
+                                     if path.is_file()),
+                    exports=sum(export_file_path(item).is_file() for item in exports), blocked=removal_block(active))
+
+
+@app.delete('/api/videos/{ident}')
+def remove_vod_import(ident: str):
+    """Remove a Twitch import, its clips, and its downloaded windows. Exported MP4s stay downloadable."""
+    with JOB_LOCK:
+        parent, windows, clips, exports, active = vod_import(ident)
+        if blocked := removal_block(active):
+            raise HTTPException(409, blocked)
+        offsets = {window['id']: window.get('vod_offset', 0) for window in windows}
+        freed = 0
+        for window in windows:
+            for path in window_files(window):
+                if path.is_file():
+                    freed += path.stat().st_size
+                    path.unlink()
+        ids = {ident, *offsets}
+        jobs = [job['id'] for job in all_rows('jobs')
+                if job.get('video_id') in ids or job.get('clip', {}).get('video_id') in ids]
+        with connect() as db:
+            for item in exports:
+                # Keep enough to list and name the export without its clip or source.
+                item.update(source_removed=True, source_name=parent['name'], source_url=parent['url'],
+                            vod_offset=offsets.get(item['video_id'], 0))
+                db.execute('UPDATE exports SET data=? WHERE id=?', (json.dumps(item), item['id']))
+            db.executemany('DELETE FROM clips WHERE id=?', ((clip['id'],) for clip in clips))
+            db.executemany('DELETE FROM videos WHERE id=?', ((video_id,) for video_id in ids))
+            db.executemany('DELETE FROM jobs WHERE id=?', ((job_id,) for job_id in jobs))
+        return dict(removed=ident, clips=len(clips), windows=len(windows), freed_bytes=freed,
+                    exports=sum(export_file_path(item).is_file() for item in exports))
+
+
 @app.post('/api/videos/{ident}/analyze')
 def analyze(ident:str,settings:Settings):
     with JOB_LOCK:
