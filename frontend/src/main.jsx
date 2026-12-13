@@ -6,7 +6,7 @@ import TweetToneSelect from './TweetToneSelect.jsx';
 import './style.css';
 
 const initial = {
-  clip_type: 'best', tweet_tone: 'witty', count: 5, min_length: 15, max_length: 45,
+  clip_type: 'best', tweet_tone: 'witty', game: 'GTA 6', count: 5, min_length: 15, max_length: 45,
   before: 10, after: 20, sensitivity: .6, audio_weight: .6, chat_weight: .4, region: null,
 };
 const types = {
@@ -412,6 +412,10 @@ function App() {
         </div>
       </fieldset>
       <div className="settings">
+        <label>Game
+          <input value={settings.game} maxLength={40} placeholder="GTA 6"
+            onChange={event => set('game', event.target.value)} disabled={generating || Boolean(submitting)}/>
+        </label>
         <TweetToneSelect value={settings.tweet_tone} onChange={tone => set('tweet_tone', tone)}
           disabled={generating || Boolean(submitting)}/>
       </div>

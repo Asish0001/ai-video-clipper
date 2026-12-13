@@ -27,26 +27,29 @@ Dependencies are pinned in manifests and `frontend/package-lock.json`. PyAV is p
 
 ## Local drafting model
 
-Install llama.cpp for original TikTok drafts and model-assisted clip ranking. The download is about 2.5 GB and is reused after setup. The app never sends media, transcripts, or notes to the model host.
+Install llama.cpp and the Qwen3-VL vision model for clip descriptions, tweets, TikTok drafts, and model-assisted ranking. The download is about 3 GB and is reused after setup. The model runs on the Apple Silicon GPU, and the app never sends media, transcripts, or notes off your computer.
 
 ```bash
 brew install llama.cpp
 mkdir -p backend/data/models
-curl -fL 'https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/1872720/Qwen3-4B-Instruct-2507-Q4_K_M.gguf' \
-  -o backend/data/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
+base='https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF/resolve/1cd86afb9a95c410a6038ab3b40d8b578c892266'
+curl -fL "$base/Qwen3VL-4B-Instruct-Q4_K_M.gguf" -o backend/data/models/Qwen3VL-4B-Instruct-Q4_K_M.gguf
+curl -fL "$base/mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf" -o backend/data/models/mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf
 ```
 
-The app also accepts a compatible local GGUF through the `CLIPPER_TEXT_MODEL` environment variable. Without the local model, clips still rank using available transcript and visual cues, and you can write post text manually. If Tesseract is installed, ranking can use text detected in candidate frames, such as an end-of-round screen.
+Clipper starts one `llama-server` the first time it needs the model and keeps it loaded until you stop Clipper. The first draft after startup waits about 30 seconds while the model loads; later requests take a few seconds each. The vision model looks at four frames of each clip, so tweets can describe gameplay that has little dialogue. The earlier text-only `Qwen3-4B-Instruct-2507-Q4_K_M.gguf` still works if the vision files are missing, but it can't see the video. You can delete it once the vision model is installed.
+
+To use a different GGUF, set `CLIPPER_TEXT_MODEL`, plus `CLIPPER_MMPROJ` for a vision model's projector. Without a local model, clips still rank using transcript and visual cues, and you write tweets and captions yourself. If Tesseract is installed, ranking can use text detected in candidate frames, such as a WASTED or end-of-round screen. The model shares memory with everything else on the Mac: on an 8 GB machine, close large apps before generating a batch.
 
 ## Workflow
 
 ### Generate clips
 
 1. Use **Upload video**, select an existing source, or read the original in place with **Open local video**. To open in place, select the video in Finder, press Option–Command–C, and choose **Paste path** in Clipper.
-2. Choose **Best moments**, **Funny reactions**, or **Gameplay highlights** and pick a **Tweet tone**. The default is **Witty**. Click **Generate clips**. Clipper ranks candidate peaks and drafts a short English tweet from the overview or from the trimmed captions and saved scene note. The tweet and its one or two relevant hashtags go on the ClipFrenzy video and into the suggested TikTok caption before the preview opens. Open **Advanced** to change detection settings or mark the chat region on a still. **Cancel** and **Retry** appear beside the progress status when applicable.
+2. Choose **Best moments**, **Funny reactions**, or **Gameplay highlights**, enter the **Game** (default **GTA 6**), and pick a **Tweet tone**. The default is **Witty**. Click **Generate clips**. Clipper ranks candidate peaks, describes each clip from its frames and dialogue, and drafts a short tweet in a gamer's voice from that description, the trimmed captions, and any saved scene note. The tweet and its one or two relevant hashtags go on the ClipFrenzy video and into the suggested TikTok caption before the preview opens. Open **Advanced** to change detection settings or mark the chat region on a still. **Cancel** and **Retry** appear beside the progress status when applicable.
 3. **Review queue** shows one clip at a time for the selected recording, with a playable 9:16 preview, source timestamps, an overview, and TikTok post text when available. **Keep** saves pending edits and moves the clip to **Saved clips**. **Skip** saves edits and sends the clip to the back of the queue. **Trash** deletes the clip record and preserves the source and existing exports. Queue order and saved clips persist across reloads. New generations append to the queue.
 
-Use **Retry missing tweets** to fill blank ClipFrenzy tweets on clips from the selected recording. This uses the grounded fallback and preserves existing tweets, manually cleared tweets, and manually saved TikTok captions.
+Use **Retry missing tweets** to fill blank ClipFrenzy tweets on clips from the selected recording. This drafts with the local model and preserves existing tweets, manually cleared tweets, and manually saved TikTok captions.
 
 ### Edit a clip
 
@@ -54,7 +57,7 @@ Use **Edit clip** to drag the trim handles or enter exact timestamps. New clips 
 
 Use **Edit details** on the card to change the gallery title or overview. Use **Edit tweet** to change the on-video text directly. In **Edit clip**, choose a **Tweet tone** and use **Regenerate on-video tweet** to draft from the pending trim and captions. **Save edits** applies the draft and refreshes the shared suggestion. Use **Prepare TikTok post** to edit the post caption. A manually saved caption keeps priority.
 
-Tweets make a short observation about the clip's topic. The body and hashtags must fit within 140 characters. **Generate clips** uses a grounded fallback when available. Otherwise, the local model gets up to 15 seconds per clip, including review and retries. **Regenerate on-video tweet** gives the model up to 75 seconds. When no draft is accepted, **Needs editing** shows the reason and a caption cue when available.
+Tweets react to what happens in the clip. The model writes four drafts, Clipper drops drafts that copy the dialogue or reuse a phrase from another tweet in the recording, and the model picks the best remaining one. Tweets use one hashtag 80% of the time and two 20% of the time: the game's tag, such as #GTA6, then a tag about the moment when one fits. They use up to three emojis only where they fit, mostly 😂 or 🤣. The body and hashtags fit within 140 characters. **Generate clips** gives each clip up to 75 seconds, including the description and the first model load. **Regenerate on-video tweet** gives the model up to 90 seconds and describes a pending trim from its own frames. When no draft is accepted, **Needs editing** shows the reason and a caption cue when available.
 
 Subtitle timings stay anchored to the source as you change the trim. In ClipFrenzy, spoken subtitles sit in the center of the black space below the footage and are slightly larger than the tweet text. Correct subtitles, pick a style, and use **Show subtitles** to control their visibility in the preview and MP4. **Download SRT** uses the saved trim and caption track. Click **Save edits** to apply your changes. The editor automatically creates a playable excerpt if the saved preview is unavailable or the browser cannot decode the source. Use **Rebuild preview** to retry.
 
@@ -74,7 +77,8 @@ TikTok Inbox upload requires a registered developer app with the Content Posting
 
 - `backend/app/main.py`: validated API, SQLite records, one sequential background worker, process lifecycle, media operations and safe managed-file endpoints.
 - `backend/app/detection.py`: peak detection and clip-type scoring.
-- `backend/app/context.py`: local language model prompts and structured results.
+- `backend/app/context.py`: prompts and structured results for clip descriptions, tweets, captions, and ranking.
+- `backend/app/llm.py`: the persistent local `llama-server` used for text and image prompts.
 - `backend/app/transcribe.py`: isolated cancellable Whisper inference/model download subprocess.
 - `backend/app/editor.py`: saved edit models and portrait framing and subtitle filters.
 - `backend/app/branding.py`: ClipFrenzy profile, post artwork, and decorative metadata used by previews and exports.

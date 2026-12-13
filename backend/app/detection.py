@@ -59,7 +59,7 @@ def rank_by_type(candidates, clip_type, model_scores):
     patterns = {
         'best': r'\b(finally|first time|never|won|winner|incredible|unbelievable|got it|did it|last second)\b',
         'funny': r'\b(laugh(?:ing|ter)?|hilarious|funny|jok(?:e|ing)|prank|what is that|what was that|oh my god|no way)\b',
-        'gameplay': r'\b(clutch|knock(?:ed)?|respawn|headshot|squad|boss|ranked|teammate|checkpoint|overtime|round|victory|combo|controller|killstreak|1v[1-9])\b',
+        'gameplay': r'\b(clutch|knock(?:ed)?|respawn|headshot|squad|boss|ranked|teammate|checkpoint|overtime|round|victory|combo|controller|killstreak|1v[1-9]|cops?|police|wanted|stars?|chase|heist|getaway|crash(?:ed)?|wasted|busted|mission|helicopter|swat|shootout|pursuit)\b',
     }
     reasons = {
         'best': 'Payoff or surprise in dialogue',
@@ -74,7 +74,8 @@ def rank_by_type(candidates, clip_type, model_scores):
         motion = visual.get('active_motion', 0)
         faces = visual.get('face_frames', 0)
         cuts = visual.get('scene_changes', 0)
-        game_result = re.search(r'\b(victory royale|game over|round won|match point|team eliminated|defeat)\b',
+        game_result = re.search(r'\b(victory royale|game over|round won|match point|team eliminated|defeat|'
+                                r'wasted|busted|mission passed|mission failed|heist complete)\b',
                                 visual.get('screen_text', ''), re.IGNORECASE)
         visual_fit = {
             'best': .8 * motion + .15 * min(cuts, 3),

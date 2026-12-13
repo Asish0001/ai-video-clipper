@@ -27,9 +27,10 @@ from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 from PIL import Image
-from .context import (DraftInput, SharedTweet, TYPE_LABELS, TweetTone, describe_clip, draft_post, draft_video_tweet,
-                      fallback_video_tweet, grounded_hashtags, judge, model_ready, shared_tweet, summary_post,
-                      tweet_anchors, tweet_moment, tweet_overview, tweet_words)
+from .context import (DEFAULT_GAME, DraftInput, SharedTweet, TYPE_LABELS, TweetTone, describe_clip, draft_post,
+                      draft_tweet, grounded_hashtags, judge, summary_post, tweet_anchors, tweet_body, tweet_moment,
+                      tweet_overview, tweet_words)
+from .llm import LocalModel, image_part
 from .branding import (BRAND_RENDER_VERSION, HOOK_ORIGIN, MAX_AVATAR_BYTES, PROFILE_ORIGIN,
                        avatar_id, decorative_counts, decorative_metadata, header_png, save_avatar, subtitle_center)
 from .detection import rank, rank_by_type
@@ -50,8 +51,10 @@ POST_DRAFT_LOCK = threading.Lock()
 TERMINAL = ('completed','failed','cancelled')
 CLIP_PREVIEW_SECONDS = 30
 POST_DRAFT_VERSION = 2
-TWEET_DEADLINE_SECONDS = 75
-AUTO_TWEET_DEADLINE_SECONDS = 15
+TWEET_DEADLINE_SECONDS = 90
+# The first clip also waits for the model to load, which takes about 30 seconds.
+AUTO_TWEET_DEADLINE_SECONDS = 75
+SCENE_FRAMES = 4
 SHARED_TWEET = 'shared_tweet'
 MISSING_TWEET = 'Add an on-video tweet before exporting in ClipFrenzy. Write one or add context and regenerate.'
 TWEET_NEEDS_CONTEXT = 'The clip overview, dialogue, and scene note don’t identify a specific action or reaction.'
@@ -59,6 +62,35 @@ TWEET_NEEDS_CONTEXT = 'The clip overview, dialogue, and scene note don’t ident
 
 class LocalProcessingTimeout(RuntimeError):
     pass
+
+
+LLM = LocalModel(ROOT)
+
+
+def model_ready(root=ROOT):
+    return LLM.ready()
+
+
+def model_call(jid=None, seconds=120):
+    """Return ask(prompt, schema, ...) bound to one deadline and to the job's cancellation."""
+    deadline = time.monotonic() + seconds
+
+    def check_job():
+        if jid:
+            check(jid)
+
+    def ask(prompt, schema, *, tokens=230, temperature=0, images=()):
+        content = [*map(image_part, images), {'type': 'text', 'text': prompt}] if images else prompt
+        try:
+            data = LLM.complete(content, schema.model_json_schema(), tokens=tokens, temperature=temperature,
+                                deadline=deadline, check=check_job)
+        except TimeoutError as error:
+            raise LocalProcessingTimeout('Local drafting timed out.') from error
+        return schema.model_validate(data)
+
+    ask.deadline = deadline
+    ask.check = check_job
+    return ask
 
 
 def connect():
@@ -241,6 +273,7 @@ def probe(path,jid=None):
 class Settings(BaseModel):
     clip_type: Literal['best', 'funny', 'gameplay'] = 'best'
     tweet_tone: TweetTone = 'witty'
+    game: str = Field(default=DEFAULT_GAME, max_length=40)
     count: int = Field(default=5,ge=1,le=30)
     min_length: float = Field(default=15,ge=1,le=300)
     max_length: float = Field(default=45,ge=1,le=300)
@@ -490,7 +523,7 @@ def rank_candidates(video, settings, audio, chat, jid):
         for start in range(0, len(candidates), 4):
             batch = candidates[start:start + 4]
             try:
-                batch_scores = judge(ROOT, run, jid, batch, settings['clip_type'])
+                batch_scores = judge(model_call(jid, 90), batch, settings['clip_type'])
                 scores.update({start + i: score for i, score in batch_scores.items() if 0 <= i < len(batch)})
             except (RuntimeError, OSError, ValueError) as error:
                 log.warning('Local clip judge unavailable: %s', error)
@@ -524,7 +557,7 @@ def draft_evidence(captions, note):
     return DraftInput(transcript=transcript, note=note)
 
 
-def suggested_post(captions, note='', jid=None, visual=None, details=None):
+def suggested_post(captions, note='', jid=None, visual=None, details=None, game=DEFAULT_GAME):
     details = details or {}
     transcript = ' '.join(c['text'].strip() for c in captions if c['text'].strip())
     clues = ' '.join([transcript, note, (visual or {}).get('screen_text', '')])
@@ -543,11 +576,8 @@ def suggested_post(captions, note='', jid=None, visual=None, details=None):
             with POST_DRAFT_LOCK:
                 if jid:
                     check(jid)
-                def run_draft(args, job_id, timeout):
-                    return run(args, job_id, timeout=min(timeout, 45) if saved_fallback else timeout)
-
-                result = draft_post(ROOT, run_draft, evidence, for_card=True, visual=visual,
-                                    details=details, jid=jid)
+                result = draft_post(model_call(jid, 45 if saved_fallback else 120), evidence, for_card=True,
+                                    visual=visual, details=details, game=game)
         except InterruptedError:
             raise
         except (RuntimeError, OSError, ValueError) as error:
@@ -617,13 +647,6 @@ def tweet_transcript(captions):
     return '\n'.join(cue['text'].strip() for cue in captions if cue['text'].strip())
 
 
-def tweet_descriptions(clip):
-    draft = clip.get('suggested_post') or {}
-    return tuple(dict.fromkeys(text for text in (
-        clip.get('gallery_title'), clip.get('title'), clip.get('overview'), draft.get('title'), draft.get('overview'),
-    ) if text))
-
-
 def saved_overview(clip):
     cached = clip.get('suggested_post') or {}
     return clip.get('overview', cached.get('overview')) or ''
@@ -632,13 +655,12 @@ def saved_overview(clip):
 @dataclass(frozen=True)
 class ClipTweetDraft:
     post: SharedTweet | None = None
-    legacy_text: str = ''
     issue: str = ''
     cue: str = ''
 
     @property
     def text(self):
-        return self.post.text if self.post else self.legacy_text
+        return self.post.text if self.post else ''
 
     def suggested_post(self, previous_post=None):
         draft = {'kind': SHARED_TWEET, 'version': POST_DRAFT_VERSION}
@@ -652,81 +674,89 @@ class ClipTweetDraft:
         return draft
 
 
-def generate_video_tweet(transcript, visual, *, note='', previous='', recent=(), descriptions=(),
-                         overview=None, tone='witty', jid=None, time_limit=None):
-    deadline = time.monotonic() + (TWEET_DEADLINE_SECONDS if time_limit is None else time_limit)
+def clip_game(clip):
+    return clip.get('game') or DEFAULT_GAME
 
-    def run_tweet(args, job_id, timeout):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+
+def clip_frames(video, start, end, jid=None, count=SCENE_FRAMES):
+    """JPEG frames spread evenly across a selection, in time order."""
+    frames = []
+    length = max(.1, end - start)
+    for index in range(count):
+        at = start + length * (index + .5) / count
+        frame = run(['ffmpeg', '-v', 'error', '-ss', f'{at:.3f}', '-i', video['path'], '-map', '0:v:0',
+                     '-frames:v', '1', '-vf', 'scale=512:-2', '-q:v', '4', '-f', 'image2pipe', '-c:v', 'mjpeg',
+                     'pipe:1'], jid, timeout=20)
+        if frame:
+            frames.append(frame)
+    return frames
+
+
+def describe_selection(video, start, end, transcript, visual, game, ask, jid=None):
+    """Title and overview for a selection, from its frames when the model can see them. Cached on disk."""
+    sees = LLM.sees_images()
+    key = hashlib.sha256(json.dumps(
+        ['scene-v1', video['id'], round(start, 2), round(end, 2), video.get('media_revision'), game, sees, transcript]
+    ).encode()).hexdigest()
+    cached = ROOT / 'cache' / f'{key}.json'
+    if cached.is_file():
+        return json.loads(cached.read_text())
+    frames = clip_frames(video, start, end, jid) if sees else []
+    details = describe_clip(ask, transcript, visual, game=game, frames=frames)
+    cached.write_text(json.dumps(details))
+    return details
+
+
+def wait_for_drafting(ask):
+    # One draft at a time keeps the shared model responsive and the deadline honest.
+    while not POST_DRAFT_LOCK.acquire(timeout=max(0, min(.2, ask.deadline - time.monotonic()))):
+        ask.check()
+        if time.monotonic() >= ask.deadline:
             raise LocalProcessingTimeout('Local tweet drafting timed out.')
-        return run(args, job_id, timeout=min(timeout, remaining))
-
-    while not POST_DRAFT_LOCK.acquire(timeout=max(0, min(.2, deadline - time.monotonic()))):
-        if jid:
-            check(jid)
-        if time.monotonic() >= deadline:
-            raise LocalProcessingTimeout('Local tweet drafting timed out.')
-    try:
-        if jid:
-            check(jid)
-        return draft_video_tweet(ROOT, run_tweet, transcript, visual=visual, note=note, previous=previous,
-                                 recent=recent, descriptions=descriptions, overview=overview, tone=tone, jid=jid)
-    finally:
-        POST_DRAFT_LOCK.release()
 
 
-def draft_clip_tweet(clip, transcript, visual, *, note=None, previous='', recent=(), tone=None, jid=None,
-                     fallback_only=False, automatic=False):
-    # Legacy requests without a tone or overview use the original transcript-based draft.
+def draft_clip_tweet(clip, transcript, visual=None, *, note=None, previous='', recent=(), tone=None, jid=None,
+                     automatic=False, bounds=None):
+    """Draft the ClipFrenzy tweet for a clip or for pending trim bounds."""
     if note is None:
         note = (clip.get('editor') or {}).get('note', '')
-    overview = tweet_overview(saved_overview(clip)) if tone is not None else None
-    if overview is not None:
-        if not tweet_anchors(f'{overview} {note} {transcript}'):
-            return ClipTweetDraft(issue=TWEET_NEEDS_CONTEXT)
-        previous = previous.split('\n#', 1)[0]
-        recent = tuple(line.split('\n#', 1)[0] for line in recent)
-    descriptions = tweet_descriptions(clip)
-
-    def try_fallback():
-        line = fallback_video_tweet(transcript, note=note, previous=previous, recent=recent,
-                                   descriptions=descriptions, overview=overview, tone=tone or 'witty')
-        if not line:
-            return ClipTweetDraft()
-        if overview is None:
-            return ClipTweetDraft(legacy_text=line)
-        post = shared_tweet(line, overview, note, transcript)
-        return ClipTweetDraft(post=post) if post else ClipTweetDraft(issue='There isn’t enough detail for a relevant hashtag.')
-
-    fallback = try_fallback() if automatic else None
-    if fallback and fallback.text:
-        return fallback
-    issue = 'The local model is unavailable and there’s no grounded fallback for this clip.'
-    if not fallback_only and model_ready(ROOT):
-        issue = 'The draft couldn’t be verified against the clip overview or dialogue.'
+    if not model_ready(ROOT):
+        return ClipTweetDraft(issue='The local model isn’t installed, so write the tweet yourself. '
+                                    'See “Local drafting model” in the README to install it.')
+    ask = model_call(jid, AUTO_TWEET_DEADLINE_SECONDS if automatic else TWEET_DEADLINE_SECONDS)
+    issue = 'None of the drafts matched the clip. Add a scene note and try again.'
+    try:
+        wait_for_drafting(ask)
         try:
-            budget = {'time_limit': AUTO_TWEET_DEADLINE_SECONDS} if automatic else {}
-            draft = generate_video_tweet(transcript, visual, note=note, previous=previous, recent=recent,
-                                         descriptions=descriptions, overview=overview, tone=tone or 'witty', jid=jid,
-                                         **budget)
-            if isinstance(draft, SharedTweet):
-                return ClipTweetDraft(post=draft)
-            if draft and draft.strip():
-                return ClipTweetDraft(legacy_text=draft.strip())
-        except InterruptedError:
-            raise
-        except (RuntimeError, OSError, ValueError) as error:
-            issue = ('The local model ran out of time and there’s no grounded fallback for this clip.'
-                     if isinstance(error, LocalProcessingTimeout)
-                     else 'The local model couldn’t return a usable draft and there’s no grounded fallback for this clip.')
-            log.warning('On-video tweet draft failed: %s', error)
-    if fallback is None:
-        fallback = try_fallback()
-    if fallback.text:
-        return fallback
-    _, cue = tweet_moment(overview or '', note, transcript, cue_only=True)
-    return ClipTweetDraft(issue=fallback.issue or issue, cue=cue)
+            ask.check()
+            # A saved overview describes the saved selection only.
+            scene = tweet_overview(saved_overview(clip)) if bounds is None else ''
+            if not scene and LLM.sees_images():
+                start, end = bounds or (clip['start'], clip['end'])
+                try:
+                    scene = describe_selection(source_video(clip['video_id']), start, end, transcript,
+                                               visual or {}, clip_game(clip), ask, jid)['overview']
+                except HTTPException:
+                    scene = ''
+            if not (scene or note.strip() or tweet_anchors(transcript)):
+                return ClipTweetDraft(issue=TWEET_NEEDS_CONTEXT)
+            post = draft_tweet(ask, transcript=transcript, scene=scene, note=note, previous=tweet_body(previous),
+                               recent=[tweet_body(line) for line in recent], game=clip_game(clip),
+                               tone=tone or 'witty')
+        finally:
+            POST_DRAFT_LOCK.release()
+        if post:
+            return ClipTweetDraft(post=post)
+    except InterruptedError:
+        raise
+    except LocalProcessingTimeout as error:
+        issue = 'The local model ran out of time. Try Regenerate.'
+        log.warning('On-video tweet draft failed: %s', error)
+    except (RuntimeError, OSError, ValueError) as error:
+        issue = 'The local model couldn’t return a usable draft. Try Regenerate.'
+        log.warning('On-video tweet draft failed: %s', error)
+    _, cue = tweet_moment(tweet_overview(saved_overview(clip)), note, transcript, cue_only=True)
+    return ClipTweetDraft(issue=issue, cue=cue)
 
 
 def is_shared_draft(clip):
@@ -748,19 +778,13 @@ def backfill_clip_tweets(db):
     for row in db.execute('SELECT data FROM clips').fetchall():
         clip = json.loads(row[0])
         editor = clip.get('editor') or {}
-        if editor.get('hook', '').strip():
-            continue
-        if editor.get('layout') != 'clipfrenzy' and (editor or not clip.get('job_id')):
-            continue
-        if editor and needs_shared_backfill(clip):
+        # Generated clips from before the editor existed open in ClipFrenzy with an empty tweet.
+        if editor or not clip.get('job_id'):
             continue
         captions = clip_captions(source_captions(clip), clip['start'], clip['end'])
-        hook = fallback_video_tweet(tweet_transcript(captions), note=editor.get('note', ''),
-                                    descriptions=tweet_descriptions(clip))
-        if hook or not editor:
-            clip['editor'] = {**editor, 'hook': hook} if editor else branded_editor(hook or '', captions)
-            clip['revision'] += 1
-            db.execute('UPDATE clips SET data=? WHERE id=?', (json.dumps(clip), clip['id']))
+        clip['editor'] = branded_editor('', captions)
+        clip['revision'] += 1
+        db.execute('UPDATE clips SET data=? WHERE id=?', (json.dumps(clip), clip['id']))
 
 
 def render_card_media(clip, video, asset, jid=None):
@@ -868,7 +892,8 @@ def process(j):
             visual = candidate.pop('visual')
             captions = clip_captions(segments, 0, candidate['end'] - candidate['start'])
             record = dict(id=uuid.uuid4().hex, video_id=v['id'], job_id=jid, created=j['created'],
-                          clip_type=s['clip_type'], captions=captions, revision=0, **candidate)
+                          clip_type=s['clip_type'], game=s.get('game') or DEFAULT_GAME, captions=captions,
+                          revision=0, **candidate)
             if has_transcript:
                 offset = candidate['start']
                 record.update(transcribed=True, source_captions=[
@@ -880,12 +905,16 @@ def process(j):
             record['gallery_title'] = record['title']
             details = {}
             if can_draft:
-                stage(jid, 'writing clip tweets', step={'current': index, 'total': total})
-                if len(tweet_anchors(transcript)) >= 2 or visual.get('screen_text'):
+                stage(jid, 'describing and writing clip tweets', step={'current': index, 'total': total})
+                if LLM.sees_images() or len(tweet_anchors(transcript)) >= 2 or visual.get('screen_text'):
+                    ask = model_call(jid, AUTO_TWEET_DEADLINE_SECONDS)
                     try:
-                        with POST_DRAFT_LOCK:
-                            check(jid)
-                            details = describe_clip(ROOT, run, transcript, visual, jid=jid)
+                        wait_for_drafting(ask)
+                        try:
+                            details = describe_selection(v, record['start'], record['end'], transcript, visual,
+                                                         record['game'], ask, jid)
+                        finally:
+                            POST_DRAFT_LOCK.release()
                     except InterruptedError:
                         raise
                     except (RuntimeError, OSError, ValueError) as error:
@@ -1067,6 +1096,7 @@ async def lifespan(app):
         finally:
             STOP.set()
             thread.join()
+            LLM.stop()
 
 app=FastAPI(title='AI Video Clipper',lifespan=lifespan)
 
@@ -1237,7 +1267,7 @@ def post_draft(data: DraftInput):
         return {'status': 'model_missing'}
     try:
         with POST_DRAFT_LOCK:
-            result = draft_post(ROOT, run, data)
+            result = draft_post(model_call(None, 120), data)
     except (RuntimeError, OSError, ValueError) as error:
         log.warning('Local post draft failed: %s', error)
         raise HTTPException(503, 'The local draft could not be generated. Try again.') from error
@@ -1317,32 +1347,40 @@ def fill_shared_post(clip, data):
 
 @app.post('/api/videos/{ident}/retry-missing-tweets')
 def retry_missing_tweets(ident: str):
+    get('videos', ident)
+    clips = [clip for clip in all_rows('clips') if clip['video_id'] == ident]
+    recent = [editor['hook'] for clip in clips if (editor := clip.get('editor') or {}).get('hook', '').strip()]
+    drafts = []
+    # Draft without holding the job lock: each clip can take several seconds.
+    for clip in clips:
+        if not can_fill_clip_hook(clip):
+            continue
+        editor = clip['editor']
+        draft = draft_clip_tweet(clip, tweet_transcript(clip['captions']), clip.get('visual_context'),
+                                 recent=recent, tone=editor.get('tweet_tone', 'witty'))
+        drafts.append((clip, draft))
+        if draft.post:
+            recent.append(draft.text)
+    filled = 0
     with JOB_LOCK:
-        get('videos', ident)
-        clips = [clip for clip in all_rows('clips') if clip['video_id'] == ident]
-        recent = [editor['hook'] for clip in clips if (editor := clip.get('editor') or {}).get('hook', '').strip()]
-        updates = []
-        attempted = 0
-        for clip in clips:
-            if not can_fill_clip_hook(clip):
-                continue
-            attempted += 1
-            editor = clip['editor']
-            draft = draft_clip_tweet(clip, tweet_transcript(clip['captions']), clip.get('visual_context'),
-                                    recent=recent, tone=editor.get('tweet_tone', 'witty'), fallback_only=True)
+        for clip, draft in drafts:
             if not draft.post:
                 continue
-            if overview := saved_overview(clip):
-                clip.setdefault('overview', overview)
-            editor['hook'] = draft.text
-            clip['suggested_post'] = draft.suggested_post()
-            clip['revision'] += 1
-            recent.append(draft.text)
-            updates.append((json.dumps(clip), clip['id']))
-        if updates:
-            with connect() as db:
-                db.executemany('UPDATE clips SET data=? WHERE id=?', updates)
-    return {'filled': len(updates), 'remaining': attempted - len(updates)}
+            try:
+                current = get('clips', clip['id'])
+            except HTTPException:
+                continue
+            # Skip clips edited while drafting.
+            if current['revision'] != clip['revision'] or not can_fill_clip_hook(current):
+                continue
+            if overview := saved_overview(current):
+                current.setdefault('overview', overview)
+            current['editor']['hook'] = draft.text
+            current['suggested_post'] = draft.suggested_post()
+            current['revision'] += 1
+            update_clip_record(current)
+            filled += 1
+    return {'filled': filled, 'remaining': len(drafts) - filled}
 
 
 def needs_shared_backfill(clip):
@@ -1372,7 +1410,8 @@ def get_suggested_post(ident: str, data: DraftRequest | None = None):
     details = {field: clip.get(field) or cached.get(field) or '' for field in ('title', 'overview')}
     if title := clip.get('gallery_title'):
         details['title'] = title
-    draft = suggested_post(clip['captions'], note, visual=clip.get('visual_context'), details=details)
+    draft = suggested_post(clip['captions'], note, visual=clip.get('visual_context'), details=details,
+                           game=clip_game(clip))
     if draft['status'] != 'ready' and post:
         draft['post'] = post
     with JOB_LOCK:
@@ -1608,29 +1647,16 @@ def regenerate_video_tweet(ident: str, edit: TweetDraftRequest):
     transcript = tweet_transcript(clip_captions(track, edit.start, edit.end))
     if len(transcript) > 30000:
         raise HTTPException(422, 'Shorten the selection before regenerating the on-video tweet.')
-    tone = edit.tone
-    if tone is None and saved_overview(clip):
-        tone = edit.editor.tweet_tone
+    tone = edit.tone or edit.editor.tweet_tone
     same_trim = (edit.start, edit.end) == (clip['start'], clip['end'])
-    visual = clip.get('visual_context') if same_trim else None
-    if tone is None and not visual and model_ready(ROOT):
-        import cv2
-
-        try:
-            source = source_video(clip['video_id'])
-            candidate = {'start': edit.start, 'end': edit.end, 'event': clip.get('event')}
-            detector = cv2.CascadeClassifier(cv2.data.haarcascades + 'haarcascade_frontalface_default.xml')
-            region = (video.get('settings') or {}).get('region')
-            visual = read_visual_context(source, candidate, region, detector, shutil.which('tesseract') is not None, None)
-        except (HTTPException, RuntimeError, OSError, cv2.error):
-            visual = None
     recent = [(item.get('editor') or {}).get('hook', '') for item in all_rows('clips')
               if item['video_id'] == clip['video_id'] and item['id'] != ident]
-    # The saved overview describes the saved selection. Draft pending edits from their own dialogue.
+    # The saved overview describes the saved selection. Describe pending edits from their own frames and dialogue.
     pending_context = not same_trim or transcript != tweet_transcript(clip['captions'])
-    draft_clip = {**clip, 'overview': ''} if pending_context else clip
-    draft = draft_clip_tweet(draft_clip, transcript, visual, note=edit.editor.note, previous=edit.editor.hook,
-                            recent=[line for line in recent if line.strip()], tone=tone)
+    draft = draft_clip_tweet(clip, transcript, clip.get('visual_context') if same_trim else None,
+                             note=edit.editor.note, previous=edit.editor.hook,
+                             recent=[line for line in recent if line.strip()], tone=tone,
+                             bounds=(edit.start, edit.end) if pending_context else None)
     if not draft.text:
         cue = f' Caption cue: “{draft.cue}”' if draft.cue else ''
         raise HTTPException(422, f'{draft.issue}{cue}')
